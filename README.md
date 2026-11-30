@@ -119,7 +119,7 @@ GGUFRun/
 
 | 內建模板 | runtime | 生圖模型 | LLM 編碼器 | VAE | 額外 |
 |---|---|---|---|---|---|
-| Qwen-Image-2.1-Turbo 官方 8 步 | `sd-master-f0aac52-bin-win-rocm-10.1.0-x64` | `qwen-image/qwen-image-2.1-turbo-Q4_K_M.gguf` | `Qwen3VL-8B-Instruct-Q4_K_M.gguf`（＋ mmproj） | `qwen_image_2.1_vae_bf16.safetensors` | 沿用你選的取樣快取 |
+| Qwen-Image-2.1-Turbo 官方 8 步 | `sd-master-532d2c1-bin-win-rocm-10.1.0-x64` | `qwen-image/qwen-image-2.1-turbo-Q4_K_M.gguf` | `Qwen3VL-8B-Instruct-Q4_K_M.gguf`（＋ mmproj） | `qwen_image_2.1_vae_bf16.safetensors` | 沿用你選的取樣快取 |
 | MOSS-Image 4 步（data-space） | `sd-master-b13a482-moss4-gfx1201-rocm-10.1.0-x64` | `moss-image/moss_image_sft_4step_int8_convrot.safetensors` | `Qwen3.5-9B-Q4_K_M.gguf` | `flux2-vae_small.safetensors` | `--tokenizer IMAGE-MODELS/moss-image/tokenizer_qwen3.5.json` |
 | MOSS-Image 8 步 DMD（data-space） | 同上 | `moss-image/moss_image_sft_8step_int8_convrot.safetensors` | 同上 | 同上 | 同上 |
 

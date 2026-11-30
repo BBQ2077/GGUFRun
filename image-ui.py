@@ -23,9 +23,11 @@ from image_save_service import ImageSaveService
 BASE = pathlib.Path(__file__).resolve().parent
 
 
-ROCM_10_RUNTIME = 'sd-master-f0aac52-bin-win-rocm-10.1.0-x64'
+ROCM_10_RUNTIME = 'sd-master-532d2c1-bin-win-rocm-10.1.0-x64'
 # sd-master-b13a482-moss4-*: local gfx1201 build with the GGUFRun MOSS data-space sampler patch.
-ROCM_10_RUNTIMES = (ROCM_10_RUNTIME, 'sd-master-1d0a58a-bin-win-rocm-10.1.0-x64',
+# f0aac52 stays listed so a manual switch back still passes the ROCm 10.1 SHA check.
+ROCM_10_RUNTIMES = (ROCM_10_RUNTIME, 'sd-master-f0aac52-bin-win-rocm-10.1.0-x64',
+                    'sd-master-1d0a58a-bin-win-rocm-10.1.0-x64',
                     'sd-master-b13a482-moss4-gfx1201-rocm-10.1.0-x64')
 ROCM_10_SDK = pathlib.PurePosixPath('RUNTIMES/rocm-sdk-10.1.0')
 # 專案自備的 ROCm SDK 套件（packages/、packages-10.1.0/、rocm-10.1-manifest.json），相對專案根目錄
