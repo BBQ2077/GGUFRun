@@ -43,13 +43,14 @@ GGUFRun 使用 Python 標準庫的 Tkinter 管理 [llama.cpp](https://github.com
 
 ## EXL3 模式（選配，AMD RX 9070 系列）
 
-GGUFRun 也能啟動 [ExLlamaV3](https://github.com/turboderp-org/exllamav3) 的 EXL3 量化模型。執行環境另外發布在 **[BBQ2077/exl3-windows-gfx1201](https://github.com/BBQ2077/exl3-windows-gfx1201)**：原生 Windows、免安裝，內附 Python／PyTorch ROCm 10.1 與預編譯核心，**只支援 gfx1201（RX 9070 XT／9070／9070 GRE、Radeon AI PRO R9700）**。不用 EXL3 就不必下載，一般 GGUF 不受影響。
+GGUFRun 也能啟動 [ExLlamaV3](https://github.com/turboderp-org/exllamav3) 的 EXL3 量化模型。執行環境另外發布在 **[BBQ2077/exl3-1.6.7-windows-gfx1201-inkling](https://github.com/BBQ2077/exl3-1.6.7-windows-gfx1201-inkling)**（ExLlamaV3 1.6.7，含 Inkling 2 Mini；1.6.2 舊版在 [BBQ2077/exl3-windows-gfx1201](https://github.com/BBQ2077/exl3-windows-gfx1201)）：原生 Windows、免安裝，內附 Python／PyTorch ROCm 10.1 與預編譯核心，**只支援 gfx1201（RX 9070 XT／9070／9070 GRE、Radeon AI PRO R9700）**。不用 EXL3 就不必下載，一般 GGUF 不受影響。
 
-1. 從該倉庫的 Releases 下載 A 包（Python 環境）與 B 包（程式），都解壓到 `RUNTIMES/exl3-gfx1201-b/`（舊的 `exl3-gfx1201/` 仍可用，介面會優先選 `-b`）。A 包用 `v2026.10.16`，B 包抓最新。
+1. 從該倉庫的 Releases 下載 A 包（Python 環境）與 B 包（程式），都解壓到 `RUNTIMES/exl3-gfx1201-inkling/`。
 2. EXL3 模型放 `LLM-MODELS-EXL3/<模型資料夾>/`，一個模型一個資料夾。例如 [turboderp/Qwen3.8-27B-exl3](https://huggingface.co/turboderp/Qwen3.8-27B-exl3) 的 `SC_3.00bpw_H4_V4` 分支（12.1 GiB，16 GB 顯卡適用），搭配 DFlash2 草稿 [parth-thakre/Qwen3.8-27B-DFlash2-EXL3-3.0bpw](https://huggingface.co/parth-thakre/Qwen3.8-27B-DFlash2-EXL3-3.0bpw) 做投機解碼。
+   Inkling 2 Mini：[turboderp/Inkling-2-Mini-exl3](https://huggingface.co/turboderp/Inkling-2-Mini-exl3) 的 `sc_3.10bpw` 分支，草稿 [incoai/Inkling-2-Mini-DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) 放 `LLM-MODELS-EXL3/Inkling-2-Mini-DFlash2-bf16/`（BF16 原檔即可，草稿清單會列出並自動配對）。
 3. 主模型下拉選 `[EXL3] …` 即改用 EXL3 啟動；「更多設定」的 **視覺（看圖，EXL3）** 可選 `off`／`gpu`／`ram`，`ram` 把視覺塔放系統 RAM，幾乎不佔顯存。
 
-`RUNTIMES/` 下可以同時放多套 EXL3 環境：介面會優先用 `exl3-gfx1201-b`（新版），沒有時才退回 `exl3-gfx1201`。
+`RUNTIMES/` 下可以同時放多套 EXL3 環境：介面會優先用 `exl3-gfx1201-inkling`，沒有時用第一套。
 「EXL3 進階」區可調的項目會依該套 `server.py` 實際支援的參數自動顯示；舊版沒有的開關會自動略過，不會讓 server 啟動失敗。
 
 **同時生成多路**：新版 runtime 的 `--parallel` 讓多個對話同時生成（1～8 路，預設 2），每一路有自己的串流與取消。
@@ -68,7 +69,7 @@ GGUFRun 也能啟動 [ExLlamaV3](https://github.com/turboderp-org/exllamav3) 的
 | 純 n-gram 草稿 `-ngram` | 沒載草稿模型時，從前文找相同片段當草稿。 |
 | 實驗項 `#490`／`#517` | 草稿查表放 RAM、量化 KV 分段搬運；預設關閉，效果依顯卡而異。 |
 
-RX 9070 16 GB 實測：Qwen3.8-27B 3.0bpw＋DFlash2，單路寫程式碼約 104～122 tok/s；2.20bpw 模型 8 路同時生成
+RX 9070 16 GB 實測：Inkling 2 Mini sc_3.10bpw＋DFlash2（草稿 5、32K Q4 KV）寫程式約 95 tok/s、文章約 68 tok/s；Qwen3.8-27B 3.0bpw＋DFlash2，單路寫程式碼約 104～122 tok/s；2.20bpw 模型 8 路同時生成
 （每路 8192 context、各 600 tokens）合計約 206～246 tok/s，開草稿深度 3 時最高。下載指令、顯存與常見問題見執行環境倉庫的 README。
 
 ## Image 模式：下載什麼、放哪裡

@@ -55,6 +55,23 @@ def is_lilicorr(path):
     return bool(path) and os.path.isdir(path) and architecture(path) == "LiLiCorrDraftModel"
 
 
+def is_plain_dflash(path):
+    """未量化的 DFlash2 草稿資料夾（例如 BF16 原檔），exllamav3 可直接載入。"""
+    return (bool(path) and os.path.isdir(path) and architecture(path) == "DFlash2DraftModel"
+            and not quant_config(path) and bool(weight_bytes(path)[0]))
+
+
+def target_depth(cfg):
+    """主模型實際執行的層數：循環架構（loop_config）把 core 段重複 num_passes 次。"""
+    n = cfg.get("num_hidden_layers")
+    loop = cfg.get("loop_config")
+    if isinstance(n, int) and isinstance(loop, dict):
+        a, b, k = loop.get("core_start"), loop.get("core_end"), loop.get("num_passes")
+        if all(isinstance(x, int) for x in (a, b, k)) and 0 <= a < b <= n and k > 1:
+            return n + (b - a) * (k - 1)
+    return n
+
+
 def is_draft(path):
     """草稿模型：架構名含 Draft（DFlash 系列）或 Assistant（Gemma4 assistant 這類外掛 MTP 草稿）。"""
     arch = architecture(path).lower()
@@ -143,7 +160,7 @@ def list_models(base, draft=False):
         return out
     for n in names:
         p = os.path.join(root, n)
-        if (is_exl3(p) or (draft and is_lilicorr(p))) and is_draft(p) == draft:
+        if (is_exl3(p) or (draft and (is_lilicorr(p) or is_plain_dflash(p)))) and is_draft(p) == draft:
             out.append((n, p, weight_bytes(p)[0]))
     return out
 
@@ -153,7 +170,7 @@ def label(name, size, draft=False):
 
 
 # ---------- Runtime ----------
-DEFAULT_RUNTIME = "exl3-gfx1201-b"   # 新版（8～64 列快路徑、自動草稿、前文快取）；不存在時退回第一套
+DEFAULT_RUNTIME = "exl3-gfx1201-inkling"   # ExLlamaV3 1.6.7（Inkling 2、MTP、HIP graph）；不存在時退回第一套
 
 
 def list_runtimes(base):
@@ -304,7 +321,7 @@ def vram_check(main, runtime, ctx, parallel, ctk="q4_0", ctv="q4_0", draft=""):
 
 
 def draft_matches(main, draft):
-    if not is_exl3(main) or not (is_exl3(draft) or is_lilicorr(draft)) or not is_draft(draft):
+    if not is_exl3(main) or not (is_exl3(draft) or is_lilicorr(draft) or is_plain_dflash(draft)) or not is_draft(draft):
         return False
     a, b = _config(main), _config(draft)
     a = a.get("llm_config", a.get("text_config", a))
@@ -319,7 +336,7 @@ def draft_matches(main, draft):
         return (a.get("hidden_size") == b.get("backbone_hidden_size")
                 and a.get("vocab_size") == bt.get("vocab_size"))
     return (a.get("hidden_size") == b.get("hidden_size") and a.get("vocab_size") == b.get("vocab_size")
-            and a.get("num_hidden_layers") == b.get("num_target_layers"))
+            and target_depth(a) == b.get("num_target_layers"))
 
 
 def guess_draft(main, base):
@@ -381,8 +398,8 @@ PLACEMENT_FIELDS = (
 # EXL3 進階：加速／快取／草稿（key, 標籤, 種類, 完整說明）。種類：check＝勾選框、entry＝輸入框。
 # 勾選框都設計成「勾了＝改變預設」：模板缺值時是空字串，空字串必須等於預設行為。
 RUNTIME_HELP = ("選要用哪一套 EXL3 執行環境（RUNTIMES/ 下有 runtime.json 標 exllamav3 的資料夾）。\n"
-                "自動＝新版 exl3-gfx1201-b 優先：多了 8～64 列快路徑、自動草稿、前文快取等功能。\n"
-                "新版有問題時選 exl3-gfx1201 退回舊版；舊版不支援的新開關會自動略過。改動後重新啟動 server。")
+                "自動＝exl3-gfx1201-inkling 優先（ExLlamaV3 1.6.7，支援 Inkling 2 Mini）；沒有時用第一套。\n"
+                "舊版 runtime 不支援的新開關會自動略過。改動後重新啟動 server。")
 ACCEL_FIELDS = (
     ("exl3_no_wmma", "停用多列快路徑", "check",
      "新版預設「開」。多路同時生成或草稿較長時，顯卡一次要算 8～64 列；這條快路徑用顯卡的矩陣單元一次算完。\n"
