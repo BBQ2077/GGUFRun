@@ -1,5 +1,8 @@
 # Runtime data (may contain prompts, personal paths, keys or browser history)
+/settings/
+/profiles.json
 /image-settings.json
+/image-presets.json
 /ui-settings.json
 /models.json
 /presets.json
@@ -14,6 +17,7 @@
 *.sqlite
 *.db
 *.bak
+*.bak-*
 *.tmp
 *.part
 *.crdownload
@@ -31,6 +35,7 @@ __pycache__/
 *.pth
 *.onnx
 *.png
+!/assets/*.png
 *.jpg
 *.jpeg
 *.webp

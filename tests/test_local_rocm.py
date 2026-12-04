@@ -7,6 +7,7 @@ from unittest import mock
 
 BASE = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BASE))
+sys.path.insert(0, str(BASE / 'lib'))
 SPEC = importlib.util.spec_from_file_location('image_ui_rocm_test', BASE / 'image-ui.py')
 ui = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(ui)

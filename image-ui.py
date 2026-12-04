@@ -10,6 +10,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -18,7 +19,8 @@ import webbrowser
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 from urllib.parse import urlencode
 
-from image_save_service import ImageSaveService
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / 'lib'))  # 輔助模組放在 lib/
+from image_save_service import ImageSaveService  # noqa: E402
 
 BASE = pathlib.Path(__file__).resolve().parent
 
@@ -104,7 +106,7 @@ def local_rocm_launch_note(executable):
     return f'[GGUFRun] HIP runtime（app-local，ROCm 7.14）：{runtime / names[0]}' + chr(10)
 
 
-SETTINGS = BASE / 'image-settings.json'
+SETTINGS = BASE / 'settings' / 'image-settings.json'
 DEFAULT_RUNTIME = 'stable-diffusion-cuda12-master-929-3f8527a/'
 FILES = {
     'diffusion': 'IMAGE-MODELS/qwen-image/qwen-image-2.1-UC-Q4_K_M.gguf',
@@ -998,6 +1000,7 @@ def load_settings(path=None):
 
 def save_settings(data, path=None):
     path = pathlib.Path(SETTINGS if path is None else path)
+    path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix('.json.tmp')
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
     os.replace(tmp, path)
@@ -1005,7 +1008,7 @@ def save_settings(data, path=None):
 
 # Image 模式的參數模板（具名參數組合）與模型綁定，獨立一份檔案，
 # 和 LLM 模式的 presets.json 分開，兩邊互不干擾。
-PRESETS_FILE = BASE / 'image-presets.json'
+PRESETS_FILE = BASE / 'settings' / 'image-presets.json'
 
 
 def default_presets():
@@ -1125,6 +1128,7 @@ def load_presets(path=None):
 def save_presets(data, path=None):
     path = pathlib.Path(PRESETS_FILE if path is None else path)
     try:
+        path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix('.json.tmp')
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
         os.replace(tmp, path)
@@ -1846,7 +1850,7 @@ class ImageApp:
             self.tpl.set(name)
             self._log(f'[模板] 已另存模板「{name}」\n')
         else:
-            messagebox.showerror('儲存失敗', '無法寫入 image-presets.json')
+            messagebox.showerror('儲存失敗', '無法寫入 settings/image-presets.json')
 
     def _tpl_rename(self):
         """改名：連綁定一起搬過去，不會留下指向舊名的孤兒綁定。"""
@@ -1876,7 +1880,7 @@ class ImageApp:
             self.tpl.set(new)
             self._log(f'[模板] 已改名：{old} → {new}\n')
         else:
-            messagebox.showerror('儲存失敗', '無法寫入 image-presets.json')
+            messagebox.showerror('儲存失敗', '無法寫入 settings/image-presets.json')
 
     def _tpl_delete(self):
         name = self._tpl_current_name()
@@ -1935,7 +1939,7 @@ class ImageApp:
         if save_presets(self._presets):
             self._log(f'[模板] 已綁定：{pathlib.Path(key).name} → 「{name}」（以後選到它自動套用）\n')
         else:
-            messagebox.showerror('儲存失敗', '無法寫入 image-presets.json')
+            messagebox.showerror('儲存失敗', '無法寫入 settings/image-presets.json')
 
     def _tpl_unbind(self):
         key = self._tpl_model_key_of(self.models[self._TPL_KEY].get())
@@ -2479,7 +2483,23 @@ class ImageApp:
         self.root.destroy()
 
 
+def relocate_settings():
+    """舊版放在根目錄的 image-settings.json／image-presets.json 搬到 settings/（新位置已有檔案就不動）。"""
+    moved = []
+    for new in (SETTINGS, PRESETS_FILE):
+        old = BASE / new.name
+        if old.resolve() != new.resolve() and old.is_file() and not new.exists():
+            try:
+                new.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(old, new)
+                moved.append(new.name)
+            except OSError:
+                pass
+    return moved
+
+
 if __name__ == '__main__':
+    relocate_settings()
     root = tk.Tk()
     ImageApp(root)
     root.mainloop()

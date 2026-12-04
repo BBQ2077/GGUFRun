@@ -12,6 +12,7 @@ from unittest import mock
 BASE = Path(__file__).resolve().parents[1]
 TMP = None   # 暫存 fixture 放系統暫存資料夾
 sys.path.insert(0, str(BASE))
+sys.path.insert(0, str(BASE / 'lib'))
 import llm_rocm
 
 RUNTIME_NAME = 'llama-b11681-rocm-sdk-10.1.0-x64'

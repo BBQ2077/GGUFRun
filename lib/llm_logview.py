@@ -1,8 +1,8 @@
 """Server 輸出整理：把 llama-server／EXL3 server 的原始輸出整理成「有用的資訊」。
 
-每一行原始輸出都會完整存檔（logs/），UI 只顯示整理後的行：
+每一行原始輸出都會完整存檔（logs/；最多 15 份、14 天、合計 50MB），UI 只顯示整理後的行：
 - 載入階段：裝置、自動分配結果、各模型上 GPU 層數、權重／KV／MoE 快取／計算緩衝放哪裡、視覺塔、投機解碼設定
-- 請求階段：預填進度、生成中即時速度、完成時一行總結（預填、快取重用、生成速度、草稿接受率、Context 用量）
+- 請求階段：預填進度、生成中即時速度（每次更新一行）、完成時一行總結（預填、快取重用、生成速度、草稿接受率、Context 用量）
 - 錯誤與值得注意的警告照實顯示；已知無害的雜訊隱藏
 """
 import collections
@@ -12,6 +12,7 @@ import json
 import os
 import re
 import subprocess
+import time
 
 _LINE = re.compile(r"^(?:\d+\.\d+\.\d+\.\d+ )?([IWED]) (.*)$")
 _TASK = re.compile(r"\| task (\d+) \|")
@@ -32,6 +33,11 @@ def _f(x):
         return 0.0
 
 
+def _is_host(buf):
+    """llama.cpp 的緩衝名稱：CPU、CPU_Mapped、Host、ROCm_Host、CUDA_Host… 都在系統 RAM。"""
+    return buf.startswith(("CPU", "Host")) or buf.endswith("_Host")
+
+
 def _mib(x):
     return f"{x:,.0f} MiB" if x >= 100 else f"{x:.1f} MiB"
 
@@ -43,6 +49,7 @@ class _Model:
         self.gpu_w = 0.0
         self.ram_w = 0.0
         self.kv_total = 0.0
+        self.map_w = 0.0          # CPU_Mapped：模型檔的 mmap 映射（檔案快取，系統可回收）
         self.kv_ram = 0.0
         self.kv_types = ""
         self.compute_gpu = 0.0
@@ -116,6 +123,9 @@ class LlamaDigest:
         if r:
             self._model("草稿")
             return [f"[載入] 草稿模型 {os.path.basename(r.group(1))}"]
+        if "creating MTP draft context" in msg:
+            self._model("MTP 草稿（內建，共用主模型權重）")
+            return []
         r = re.search(r"projected to use (\d+) MiB of device memory vs\. (\d+) MiB of free", msg)
         if r:
             return [f"[自動分配] 照目前參數預估用 {int(r.group(1)):,} MiB 顯存，可用 {int(r.group(2)):,} MiB"]
@@ -141,20 +151,27 @@ class LlamaDigest:
             return []
         r = re.search(r"(\S+) model buffer size =\s*([\d.]+) MiB", msg)
         if r:
-            if r.group(1).startswith(("CPU", "Host")):
+            if r.group(1) == "CPU_Mapped":
+                self.cur.map_w += _f(r.group(2))
+            elif _is_host(r.group(1)):
                 self.cur.ram_w += _f(r.group(2))
             else:
                 self.cur.gpu_w += _f(r.group(2))
             return []
         r = re.search(r"(\S+) KV buffer size =\s*([\d.]+) MiB", msg)
         if r:
-            if r.group(1).startswith(("CPU", "Host")):
+            if _is_host(r.group(1)):
                 self.cur.kv_ram += _f(r.group(2))
             return []
-        r = re.search(r"llama_kv_cache: size =\s*([\d.]+) MiB.*K \((\w+)\):.*V \((\w+)\)", msg)
+        r = re.search(r"llama_kv_cache: size =\s*([\d.]+) MiB.*K \((\w+)\):\s*([\d.]+) MiB, V \((\w+)\):\s*([\d.]+) MiB", msg)
         if r:
             self.cur.kv_total += _f(r.group(1))
-            self.cur.kv_types = f"{r.group(2)}/{r.group(3)}"
+            # 只有 K 的快取（V 0 MiB）不算 V 的型別
+            t = f"{r.group(2)}/{r.group(4)}" if _f(r.group(5)) else ""
+            if t and t not in self.cur.kv_types.split("、"):
+                self.cur.kv_types = "、".join(x for x in (self.cur.kv_types, t) if x)
+            elif not self.cur.kv_types:
+                self.cur.kv_types = f"{r.group(2)}/-"
             return []
         r = re.search(r"MoE cache size =\s*([\d.]+) MiB for ([\d.]+) MiB of host experts, (\d+)% of the misses on the CPU", msg)
         if r:
@@ -164,7 +181,7 @@ class LlamaDigest:
             return []
         r = re.search(r"(\S+) compute buffer size =\s*([\d.]+) MiB", msg)
         if r and "reserve_compute_meta" not in msg:
-            if r.group(1).startswith(("CPU", "ROCm_Host", "Host")):
+            if _is_host(r.group(1)):
                 self.cur.compute_ram = _f(r.group(2))
             else:
                 self.cur.compute_gpu = _f(r.group(2))
@@ -188,6 +205,10 @@ class LlamaDigest:
         r = re.search(r"adding speculative implementation '([\w-]+)'", msg)
         if r:
             self._spec = r.group(1)
+            return []
+        r = re.search(r"- gpu_layers=\S+, cache_k=(\w+), cache_v=(\w+)", msg)
+        if r:
+            self.extra.append(f"投機解碼草稿 KV：{r.group(1)}/{r.group(2)}（由 -ctkd／-ctvd 決定，跟主模型的 -ctk／-ctv 分開）")
             return []
         r = re.search(r"- n_max=(\d+), n_min=(\d+), p_min=([\d.]+)", msg)
         if r:
@@ -217,13 +238,16 @@ class LlamaDigest:
         out = ["[就緒] ===== 載入摘要 ====="]
         gpu_total = 0.0
         for m in self.models:
-            if not m.layers and not m.gpu_w and not m.ram_w:
+            if not m.layers and not m.gpu_w and not m.ram_w and not m.map_w and not m.kv_total:
                 out.append(f"  {m.name}：已載入（細節要 -lv 4 才看得到）")
                 continue
             kv_gpu = max(0.0, m.kv_total - m.kv_ram)
-            row = [f"{m.name}：{m.layers or '?'} 層上 GPU", f"權重 顯卡 {_mib(m.gpu_w)}"]
+            row = [f"{m.name}：{m.layers or '?'} 層上 GPU", f"權重 顯卡 {_mib(m.gpu_w)}"] \
+                if (m.layers or m.gpu_w or m.ram_w or m.map_w) else [m.name]
             if m.ram_w:
                 row.append(f"RAM {_mib(m.ram_w)}")
+            if m.map_w:
+                row.append(f"檔案映射 {_mib(m.map_w)}（mmap，系統可回收）")
             if m.kv_total:
                 row.append(f"KV {m.kv_types} 顯卡 {_mib(kv_gpu)}" + (f"、RAM {_mib(m.kv_ram)}" if m.kv_ram else ""))
             if m.compute_gpu:
@@ -352,16 +376,50 @@ class Exl3Digest:
 
 
 # ---- 原始輸出存檔 ----
-def open_raw_log(base, engine, keep=30):
-    """logs/<engine>-<時間>.log；只保留最新 keep 個。回傳 (檔案物件, 路徑)。"""
-    d = os.path.join(base, "logs")
-    os.makedirs(d, exist_ok=True)
-    old = sorted(glob.glob(os.path.join(d, f"{engine}-*.log")))
-    for f in old[:max(0, len(old) - keep + 1)]:
+# logs/ 保留規則（llama 與 exl3 合併計算）：最多 15 份、只留 14 天內、總量不超過 50MB。
+LOG_KEEP = 15
+LOG_DAYS = 14
+LOG_MAX_BYTES = 50 * 2 ** 20
+_LOG_NAME = re.compile(r"^(llama|exl3)-\d{8}-\d{6}\.log$", re.I)
+
+
+def prune_logs(d, keep=LOG_KEEP, days=LOG_DAYS, max_bytes=LOG_MAX_BYTES, now=None, protect=()):
+    """從最新的往回留：份數、天數、總量任一超過就刪掉較舊的。回傳被刪掉的路徑清單。
+    只處理本程式產生的 llama-*.log／exl3-*.log，其他檔案不動；protect 內的檔案（正在寫的）一定保留並計入。"""
+    now = time.time() if now is None else now
+    protect = {os.path.normcase(os.path.abspath(p)) for p in protect if p}
+    files = []
+    for f in glob.glob(os.path.join(d, "*.log")):
+        if not _LOG_NAME.match(os.path.basename(f)):
+            continue
+        try:
+            st = os.stat(f)
+        except OSError:
+            continue
+        files.append((st.st_mtime, st.st_size, f))
+    files.sort(reverse=True)
+    mine = [(size, f) for _m, size, f in files if os.path.normcase(os.path.abspath(f)) in protect]
+    removed, kept, total = [], len(mine), sum(size for size, _f in mine)
+    for mtime, size, f in files:
+        if os.path.normcase(os.path.abspath(f)) in protect:
+            continue
+        if kept < keep and now - mtime <= days * 86400 and total + size <= max_bytes:
+            kept += 1
+            total += size
+            continue
         try:
             os.remove(f)
+            removed.append(f)
         except OSError:
             pass
+    return removed
+
+
+def open_raw_log(base, engine, keep=LOG_KEEP, days=LOG_DAYS, max_bytes=LOG_MAX_BYTES):
+    """logs/<engine>-<時間>.log；先依保留規則清掉舊檔（新檔佔一份名額）。回傳 (檔案物件, 路徑)。"""
+    d = os.path.join(base, "logs")
+    os.makedirs(d, exist_ok=True)
+    prune_logs(d, keep=max(0, keep - 1), days=days, max_bytes=max_bytes)
     path = os.path.join(d, f"{engine}-{datetime.datetime.now():%Y%m%d-%H%M%S}.log")
     return open(path, "a", encoding="utf-8", errors="replace"), path
 

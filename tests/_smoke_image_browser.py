@@ -17,6 +17,7 @@ from PIL import Image
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / 'lib'))
 from image_save_service import ImageSaveService
 HTML = (ROOT / 'assets/image-web.html').read_bytes()
 
@@ -227,7 +228,7 @@ async def main():
                     {'model_name': None, 'model_path': None, 'model_url': None, 'name': 'Lanczos', 'scale': 4},
                     {'model_name': None, 'model_path': None, 'model_url': None, 'name': 'Nearest', 'scale': 4},
                     {'model_name': 'ESRGAN_4x', 'model_url': None, 'scale': 4,
-                     'model_path': 'D:/ExampleProject/IMAGE-MODELS/upscalers/RealESRGAN_x4plus_anime_6B.pth',
+                     'model_path': 'D:/GGUFRun/IMAGE-MODELS/upscalers/RealESRGAN_x4plus_anime_6B.pth',
                      'name': 'RealESRGAN_x4plus_anime_6B'}]).encode()
                 for _ in range(60):
                     if await evaluate("document.querySelector('#hr-upscaler').options.length") == 3:

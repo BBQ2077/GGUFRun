@@ -9,6 +9,7 @@ from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / 'lib'))
 import llm_exl3  # noqa: E402
 
 SPEC = importlib.util.spec_from_file_location("gguf_ui", ROOT / "gguf-ui.py")

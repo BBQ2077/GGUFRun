@@ -6,21 +6,22 @@ llama-server GUI 控制台（本地模型管理｜可攜式：自動以本程式
 - 啟停本地 llama-server（自動偵測「RUNTIMES/」下的 llama runtime，可在 UI 切換）
 - 模式：Normal / 投機解碼（草稿模型可「自動配對」，也可從下拉手動指定，含手動添加的 DF）
 - 網頁按鈕：用瀏覽器開啟 http://127.0.0.1:<埠>/ （網址跟隨「埠」欄位變化）
-- 選項：-ngl / -ngld、KV 型別 K/V（f16/q8_0/q4_0）、Flash-Attn、Context 大小、KV 放 RAM、思考模式、思考預算、埠
-- 進階取樣：主視窗「⚙ 進階取樣設定」開啟獨立視窗（4 分頁 / 21 個參數）
-  temp / top-p / top-k / min-p / repeat-penalty / repeat-last-n / presence-penalty / frequency-penalty
-  DRY 系列（multiplier / base / allowed-length / penalty-last-n / sequence-breaker）
-  XTC / typical / dynatemp / mirostat｜留空 = 不送出該參數
+- 每顆模型各自記住一份完整設定（profiles.json）：執行檔、草稿、模式、所有參數、聊天模板檔、LoRA；
+  選模型就載入它的設定，「💾 存到此模型」才寫檔；參數模板只含參數，可套到任何模型
+- 主畫面：模型卡＋常用設定（整塊捲動）｜啟動列＋日誌（分隔線可拉大）；其他參數在「⚙ 進階設定…」視窗
+  留空 = 不送出該參數（用 llama.cpp 內建預設）
+- 穩定性：可停用 HIP Graph（GGML_CUDA_DISABLE_GRAPHS=1）、崩潰時解讀結束碼並可自動重啟
 - 防重複：開啟時靜默掃描、每次「啟動」強制預檢（接管／終止重啟／取消）
 - 防孤兒：關閉視窗自動收掉 server，程式結束 atexit 保底清理（只用 exact PID）
-- 顯示狀態與即時日誌
+- 日誌：畫面保留 3000 行、進度每次往下加一行；logs/ 保留 15 份、14 天、合計 50MB
 只用標準庫 tkinter，不需額外安裝。建議用系統 python3 執行。
 """
-import os, re, subprocess, threading, time, socket, json, shutil, tempfile, queue, urllib.request, atexit, webbrowser
+import os, re, sys, subprocess, threading, time, socket, json, shutil, tempfile, queue, urllib.request, atexit, webbrowser
 import tkinter as tk
-from tkinter import ttk, scrolledtext, messagebox, filedialog
+from tkinter import ttk, scrolledtext, messagebox, filedialog, font as tkfont
 
-# 選配模組：沒有 llm_rocm.py／llm_exl3.py 也能跑一般 GGUF，只是少了 ROCm 預檢與 EXL3 支援
+# 輔助模組放在 lib/。選配：沒有 llm_rocm.py／llm_exl3.py 也能跑一般 GGUF，只是少了 ROCm 預檢與 EXL3 支援
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
 try:
     from llm_rocm import prepare_llama_launch
 except ImportError:
@@ -94,7 +95,8 @@ SRV = (os.path.join(RUNTIMES[0][1], "llama-server.exe") if RUNTIMES
 # 本專案自己會用到的所有 runtime 目錄（判斷「殘留的測試 server」用）
 RUNTIME_DIRS = tuple(os.path.normcase(d).lower() for _n, d in RUNTIMES) or \
                (os.path.normcase(os.path.dirname(SRV)).lower(),)
-REGISTRY = os.path.join(BASE, "models.json")     # 手動添加的模型清單（長久儲存）
+SETTINGS_DIR = os.path.join(BASE, "settings")     # 使用者設定（不進 git）
+REGISTRY = os.path.join(SETTINGS_DIR, "models.json")     # 手動添加的模型清單（長久儲存）
 
 
 def atomic_write_json(path, data):
@@ -102,6 +104,7 @@ def atomic_write_json(path, data):
     directory = os.path.dirname(os.path.abspath(path)) or "."
     tmp_path = ""
     try:
+        os.makedirs(directory, exist_ok=True)
         fd, tmp_path = tempfile.mkstemp(prefix="." + os.path.basename(path) + ".", suffix=".tmp",
                                         dir=directory, text=True)
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
@@ -109,7 +112,14 @@ def atomic_write_json(path, data):
             f.write("\n")
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp_path, path)
+        for i in range(6):
+            try:
+                os.replace(tmp_path, path)
+                break
+            except PermissionError:
+                if i == 5:
+                    raise
+                time.sleep(0.1 * (i + 1))      # 防毒、索引、雲端同步短暫鎖檔
         tmp_path = ""
         return True
     except Exception:
@@ -318,6 +328,31 @@ def load_registry():
 def save_registry(lst):
     """原子寫回 models.json（長久儲存）；成功回 True。"""
     return atomic_write_json(REGISTRY, {"manual": lst})
+
+
+def prune_missing_registry():
+    """models.json 裡檔案已經不存在的項目移出清單；回傳被移掉的路徑。"""
+    reg = load_registry()
+    keep = [e for e in reg if os.path.exists(e["path"])]
+    gone = [e["path"] for e in reg if not os.path.exists(e["path"])]
+    if gone and not save_registry(keep):
+        return []
+    return gone
+
+
+_SPLIT = re.compile(r"^(.*-)(\d{5})-of-(\d{5})\.gguf$", re.I)
+
+
+def model_files(path):
+    """這個模型實際佔用的檔案：分卷 GGUF（-00001-of-0000N）回傳全部分卷；資料夾或單檔回傳自己。"""
+    if not path or os.path.isdir(path):
+        return [path] if path else []
+    m = _SPLIT.match(os.path.basename(path))
+    if not m:
+        return [path]
+    d, n = os.path.dirname(path), int(m.group(3))
+    parts = [os.path.join(d, f"{m.group(1)}{i:05d}-of-{m.group(3)}.gguf") for i in range(1, n + 1)]
+    return [x for x in parts if os.path.exists(x)] or [path]
 
 
 def registry_kind(path):
@@ -731,49 +766,272 @@ ADV_MOE = [
      "這是給非 MoE（dense）模型用的；MoE 模型的專家權重請用上面的 -ncmoe。"),
 ]
 
-SETTINGS_FILE = os.path.join(BASE, "ui-settings.json")
-PRESETS_FILE = os.path.join(BASE, "presets.json")   # 模板（具名參數組合）＋模型綁定
+PROFILES_FILE = os.path.join(SETTINGS_DIR, "profiles.json")     # 每顆模型的設定＋參數模板＋全域設定
+SETTINGS_FILE = os.path.join(BASE, "ui-settings.json")  # 舊版格式：只在第一次轉換時讀取
+PRESETS_FILE = os.path.join(BASE, "presets.json")       # 舊版格式：只在第一次轉換時讀取
+LEGACY_DIR = os.path.join(BASE, "tools", "backups")     # 轉換後舊檔移到這裡
+
+# 每顆模型各自記住的欄位（adv＝常用設定與進階設定的其餘欄位，整包記）
+PROFILE_KEYS = ("mode", "ctx", "ngl", "ngld", "ctk", "ctv", "rbud", "fa", "nkvo", "think", "jinja",
+                "runtime", "drafter_path")
+# 參數模板不帶的欄位：跟「哪顆模型／哪套執行檔」綁在一起，套到別顆模型沒有意義
+TEMPLATE_SKIP = ("runtime", "drafter_path")
+TEMPLATE_SKIP_ADV = ("chattpl", "lora", "lora_scale", "exl3_runtime", "hip_nograph", "auto_restart")
+STORE_VERSION = 2
 
 
-def load_presets():
-    """讀回模板檔。回傳 {"templates": {名: {...}}, "bind": {模型路徑: 名}}"""
+def model_key(path):
+    """模型設定的索引鍵：完整路徑（不分大小寫）。"""
+    return os.path.normcase(os.path.abspath(path)) if path else ""
+
+
+def empty_store():
+    return {"version": STORE_VERSION, "last_model": "", "global": {"port": str(PORT)},
+            "models": {}, "templates": {}}
+
+
+def template_from(profile):
+    """從一份模型設定抽出參數模板：拿掉模型、草稿、執行檔、聊天模板檔、LoRA 這些模型專屬欄位。"""
+    t = {k: profile[k] for k in PROFILE_KEYS if k in profile and k not in TEMPLATE_SKIP}
+    adv = profile.get("adv") if isinstance(profile.get("adv"), dict) else {}
+    t["adv"] = {k: v for k, v in adv.items() if k not in TEMPLATE_SKIP_ADV}
+    return t
+
+
+def _legacy_profile(src):
+    p = {k: src[k] for k in PROFILE_KEYS if k in src}
+    th = p.get("think")
+    if isinstance(th, bool):
+        p["think"] = "on" if th else "off"
+    p["adv"] = dict(src["adv"]) if isinstance(src.get("adv"), dict) else {}
+    return p
+
+
+TPL_NONE = "（不使用模板）"
+
+TOP_KEY_LABELS = {"mode": "模式", "ctx": "Context", "ngl": "-ngl 主模型層數", "ngld": "-ngld 草稿層數",
+                  "ctk": "KV 型別 K", "ctv": "KV 型別 V", "rbud": "思考預算", "fa": "Flash-Attn",
+                  "nkvo": "KV 放系統 RAM", "think": "思考模式", "jinja": "Jinja 聊天模板"}
+
+
+def legacy_template_of(key, tpls, bind):
+    """舊版裡這顆模型對應的模板名：綁定的模板優先，其次是記錄的主模型就是這顆的模板。"""
+    for bk, name in bind.items():
+        if isinstance(bk, str) and isinstance(name, str) and name.strip() in tpls                 and model_key(fix_path(bk)) == key:
+            return name.strip()
+    for name in sorted(tpls):
+        mp = tpls[name].get("model_path") if isinstance(tpls[name], dict) else None
+        if isinstance(mp, str) and mp and model_key(fix_path(mp)) == key and name.strip():
+            return name.strip()
+    return ""
+
+
+def migrate_legacy(presets, settings, runtimes=()):
+    """舊版 presets.json＋ui-settings.json → 新格式（profiles.json 的內容）。
+
+    每顆模型的設定來源，依序取第一個有的：
+      1. 綁定到這顆模型的模板
+      2. 記錄的主模型就是這顆的模板
+      3. ui-settings.json（上次存的那顆模型）
+    執行檔：來源記的那套還在就用它，否則用 runtime_of 記的那套；聊天模板檔取 chattpl_of。
+    舊模板全部保留成參數模板（拿掉模型專屬欄位）。"""
+    presets = presets if isinstance(presets, dict) else {}
+    settings = settings if isinstance(settings, dict) else {}
+
+    def _dict(v):
+        return v if isinstance(v, dict) else {}
+
+    tpls, bind = _dict(presets.get("templates")), _dict(presets.get("bind"))
+    rt_of, ct_of = _dict(presets.get("runtime_of")), _dict(presets.get("chattpl_of"))
+    runtimes = set(runtimes or ())
+    sources = {}   # key -> (優先序, 路徑, 來源)
+
+    def offer(path, src, prio):
+        if not isinstance(path, str) or not path or not isinstance(src, dict):
+            return
+        path = fix_path(path)
+        k = model_key(path)
+        if k not in sources or prio < sources[k][0]:
+            sources[k] = (prio, path, src)
+
+    for name in sorted(tpls):
+        t = tpls[name]
+        if isinstance(t, dict):
+            offer(t.get("model_path"), t, 1)
+    for bk, name in bind.items():
+        t = tpls.get(name)
+        if not isinstance(t, dict) or not isinstance(bk, str):
+            continue
+        if any(c in bk for c in ("\\", "/", ":")):
+            mp = t.get("model_path") if isinstance(t.get("model_path"), str) else ""
+            offer(mp if mp and model_key(fix_path(mp)) == model_key(fix_path(bk)) else bk, t, 0)
+    offer(settings.get("model_path"), settings, 2)
+
+    store = empty_store()
+    for k, (_prio, path, src) in sources.items():
+        prof = _legacy_profile(src)
+        prof["path"] = path
+        rt = prof.get("runtime")
+        alt = rt_of.get(k)
+        if runtimes and rt not in runtimes and isinstance(alt, str) and alt in runtimes:
+            prof["runtime"] = alt
+        elif not isinstance(rt, str) and isinstance(alt, str):
+            prof["runtime"] = alt
+        ct = ct_of.get(k)
+        prof["adv"]["chattpl"] = ct if isinstance(ct, str) else ""
+        tn = legacy_template_of(k, tpls, bind)
+        if tn:
+            prof["template"] = tn
+        store["models"][k] = prof
+    for name, t in tpls.items():
+        if isinstance(t, dict) and isinstance(name, str) and name.strip():
+            store["templates"][name.strip()] = template_from(_legacy_profile(t))
+    mp = settings.get("model_path")
+    store["last_model"] = fix_path(mp) if isinstance(mp, str) and mp else ""
+    if isinstance(settings.get("port"), str) and settings["port"].strip():
+        store["global"]["port"] = settings["port"].strip()
+    return store
+
+
+def normalize_store(d):
+    """讀進來的 profiles.json 補齊結構；格式不對回 None。"""
+    if not isinstance(d, dict) or d.get("version") != STORE_VERSION:
+        return None
+    s = empty_store()
+    s["last_model"] = d["last_model"] if isinstance(d.get("last_model"), str) else ""
+    if isinstance(d.get("global"), dict):
+        s["global"].update({k: v for k, v in d["global"].items() if isinstance(k, str)})
+    for part in ("models", "templates"):
+        if isinstance(d.get(part), dict):
+            s[part] = {k: v for k, v in d[part].items() if isinstance(k, str) and isinstance(v, dict)}
+    return s
+
+
+def _read_json(path):
     try:
-        with open(PRESETS_FILE, "r", encoding="utf-8") as f:
-            d = json.load(f)
-        if isinstance(d, dict):
-            d.setdefault("templates", {})
-            d.setdefault("bind", {})
-            d.pop("default", None)
-            d.setdefault("default_model", "")
-            d.setdefault("runtime_of", {})
-            d.setdefault("chattpl_of", {})
-            if isinstance(d["templates"], dict) and isinstance(d["bind"], dict):
-                if not isinstance(d["runtime_of"], dict):
-                    d["runtime_of"] = {}
-                if not isinstance(d["chattpl_of"], dict):
-                    d["chattpl_of"] = {}
-                return d
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
     except Exception:
-        pass
-    return {"templates": {}, "bind": {}, "default_model": "", "runtime_of": {}, "chattpl_of": {}}
+        return False
 
 
-def save_presets(d):
-    return atomic_write_json(PRESETS_FILE, d)
+def load_store():
+    """讀 profiles.json；沒有就從舊版 presets.json／ui-settings.json 轉換。回傳 (store, 日誌訊息)。"""
+    d = _read_json(PROFILES_FILE)
+    if d is not None:
+        s = normalize_store(d) if d is not False else None
+        if s is not None:
+            return s, ""
+        bad = f"{PROFILES_FILE}.bad-{time.strftime('%Y%m%d-%H%M%S')}"
+        try:
+            os.replace(PROFILES_FILE, bad)
+        except OSError:
+            bad = PROFILES_FILE
+        return empty_store(), f"[設定] ⚠ profiles.json 讀不出來，已改名保留為 {os.path.basename(bad)}，目前用預設值\n"
+    presets, settings = _read_json(PRESETS_FILE), _read_json(SETTINGS_FILE)
+    if not isinstance(presets, dict) and not isinstance(settings, dict):
+        return empty_store(), ""
+    store = migrate_legacy(presets, settings, [n for n, _d in RUNTIMES])
+    if not atomic_write_json(PROFILES_FILE, store):
+        return store, "[設定] ⚠ 舊設定已讀入，但寫不進 profiles.json（這次照常使用）\n"
+    dst = os.path.join(LEGACY_DIR, "settings-v1-" + time.strftime("%Y%m%d-%H%M%S"))
+    moved = []
+    for f in (PRESETS_FILE, SETTINGS_FILE):
+        if os.path.exists(f):
+            try:
+                os.makedirs(dst, exist_ok=True)
+                shutil.move(f, os.path.join(dst, os.path.basename(f)))
+                moved.append(os.path.basename(f))
+            except OSError:
+                pass
+    return store, (f"[設定] 已轉換成每模型設定：{len(store['models'])} 顆模型、{len(store['templates'])} 個參數模板"
+                   + (f"；舊檔 {'、'.join(moved)} 移到 {dst}" if moved else "") + "\n")
 
 
-def load_settings():
-    """讀回上次 UI 設定（檔案不存在或壞掉就回空 dict）"""
+def save_store(store):
+    return atomic_write_json(PROFILES_FILE, store)
+
+
+# ---------- 程序結束碼解讀（崩潰說明） ----------
+_NTSTATUS = {
+    0xC0000005: ("記憶體存取違規（0xC0000005）",
+                 "程式讀寫了不該碰的記憶體位置，被 Windows 強制結束。"),
+    0xC0000409: ("程式自行中止（0xC0000409）",
+                 "llama.cpp 內部檢查失敗（GGML_ASSERT／abort）後主動結束。"),
+    0xC00000FD: ("堆疊溢位（0xC00000FD）", "呼叫層數太深或區域變數太大，把堆疊用完。"),
+    0xC0000374: ("記憶體堆積損毀（0xC0000374）", "程式的記憶體管理資料被寫壞。"),
+    0xC000001D: ("CPU 不支援的指令（0xC000001D）",
+                 "這套執行檔用到這顆 CPU 沒有的指令集（例如 AVX-512）。"),
+    0xC0000135: ("找不到 DLL（0xC0000135）", "執行檔旁邊缺少必要的 DLL（ROCm／HIP 執行環境不完整）。"),
+    0xC0000139: ("DLL 版本不符（0xC0000139）", "DLL 裡找不到需要的函式，多半是混用了不同版本的 DLL。"),
+    0xC0000017: ("記憶體不足（0xC0000017）", "系統記憶體不夠，程式無法再配置記憶體。"),
+    0xC000013A: ("被中止（0xC000013A）", "程序收到 Ctrl+C／關閉訊號。"),
+}
+_FRAME = re.compile(r"([\w.\-]+\.dll)\([^)]*\)\s*\+\s*0x[0-9A-Fa-f]+ byte\(s\),\s*([^\s(]+)\(\)")
+
+
+def exit_code_u32(code):
     try:
-        with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
-            d = json.load(f)
-        return d if isinstance(d, dict) else {}
-    except Exception:
-        return {}
+        return int(code) & 0xFFFFFFFF
+    except (TypeError, ValueError):
+        return None
 
 
-def save_settings(d):
-    return atomic_write_json(SETTINGS_FILE, d)
+def is_crash_code(code):
+    """Windows 例外結束（0xC0000000 起跳），不含 Ctrl+C。設定錯誤（exit 1）不算崩潰。"""
+    c = exit_code_u32(code)
+    return c is not None and c >= 0xC0000000 and c != 0xC000013A
+
+
+def explain_exit(code, lines=()):
+    """結束碼＋最後幾行原始輸出 → 看得懂的說明。正常結束回 None。
+    回傳 {"title", "reason", "advice": [...], "frames": [(dll, 函式)], "hip_graph": bool, "crash": bool}"""
+    if code in (0, None):
+        return None
+    lines = [str(x) for x in lines]
+    text = "\n".join(lines)
+    c = exit_code_u32(code)
+    m = re.search(r"Exception Code:\s*0x([0-9A-Fa-f]+)", text)
+    if m:
+        c = int(m.group(1), 16)
+    if c in _NTSTATUS:
+        title, reason = _NTSTATUS[c]
+    elif c is not None and c >= 0xC0000000:
+        title, reason = f"Windows 例外結束（0x{c:08X}）", "程式發生例外，被 Windows 強制結束。"
+    else:
+        title, reason = f"結束碼 {code}", "llama-server 回報錯誤後自己結束（多半是載入失敗：檔案、顯存或參數不合）。"
+    frames = [(fm.group(1), fm.group(2)) for fm in (_FRAME.search(ln) for ln in lines) if fm]
+    hip_graph = "hipGraph" in text
+    gpu_dll = any(d.lower().startswith(("amdhip", "ggml-hip", "ggml-cuda", "rocblas", "hipblas"))
+                  for d, _f in frames)
+    low = text.lower()
+    advice = []
+    if hip_graph:
+        reason += ("崩在 AMD HIP 執行環境的 hipGraphLaunch（重播計算圖時）。這是 HIP Graph 在 Windows／RDNA4 上的"
+                   "已知問題（llama.cpp issue #24961、#21967），屬偶發，跟模型檔或取樣參數無關。")
+        advice.append("到「⚙ 進階設定 → 穩定性／自訂」勾「停用 HIP Graph（防崩潰）」，按 💾 存到這顆模型後重新啟動"
+                      "（環境變數 GGML_CUDA_DISABLE_GRAPHS=1，生成速度約慢幾 %）")
+    elif gpu_dll:
+        reason += "崩在顯卡執行環境（HIP／ROCm）裡。"
+        advice.append("先試勾「停用 HIP Graph（防崩潰）」；還會崩就換一套執行檔，或調小 Context／-ngl")
+    if any(k in low for k in ("out of memory", "erroroutofmemory", "failed to allocate", "unable to allocate")):
+        advice.append("輸出裡有記憶體不足的訊息：調小 Context、KV 改 q4_0，或把更多 MoE 專家放 RAM（-ncmoe）")
+    m = re.search(r"GGML_ASSERT\((.+?)\) failed", text)
+    if m:
+        reason += f"觸發的檢查：GGML_ASSERT({m.group(1)})。"
+    if c in (0xC0000135, 0xC0000139):
+        advice.append("換一套完整的執行檔資料夾（不要混用不同 build 的 DLL）")
+    if c == 0xC000001D:
+        advice.append("換一套沒有用到 AVX-512 等新指令的執行檔")
+    if not advice:
+        err = [ln.strip() for ln in lines if re.search(r"error|failed|abort|exception", ln, re.I)]
+        if err:
+            advice.append("關鍵訊息：" + err[-1][:200])
+        advice.append("完整內容在「📂 完整 log」")
+    return {"title": title, "reason": reason, "advice": advice, "frames": frames[:8],
+            "hip_graph": hip_graph, "crash": is_crash_code(c)}
 
 
 proc = None  # type: subprocess.Popen | None
@@ -932,32 +1190,105 @@ KV_EXL3 = KV_GGUF + ["q3", "q2"]   # EXL3 的 -cq 吃 2～8 位元，K／V 可�
 
 
 class Tip:
-    """滑鼠移到控件上時顯示一行簡短說明"""
+    """滑鼠停 0.5 秒才顯示說明；移開、點擊、捲動立即收起。"""
+    DELAY = 500
+    _shown = None
+    _pending = None
+    _quiet_until = 0.0
 
     def __init__(self, widget, text):
-        self.w, self.text, self.tip = widget, text, None
+        self.w, self.text, self.tip, self._job = widget, text, None, None
         self.extra = ""   # 依目前引擎附加的說明（例：EXL3 不適用的原因）
-        widget.bind("<Enter>", self._show, add="+")
+        widget.bind("<Enter>", self._enter, add="+")
         widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
 
-    def _show(self, _=None):
-        if self.tip:
+    def _enter(self, _=None):
+        self._cancel()
+        try:
+            self._job = self.w.after(self.DELAY, self._show)
+            Tip._pending = self
+        except tk.TclError:
+            pass
+
+    def _cancel(self):
+        if self._job:
+            try:
+                self.w.after_cancel(self._job)
+            except tk.TclError:
+                pass
+            self._job = None
+        if Tip._pending is self:
+            Tip._pending = None
+
+    def _show(self):
+        self._job = None
+        if Tip._pending is self:
+            Tip._pending = None
+        if self.tip or time.monotonic() < Tip._quiet_until:
             return
         body = "\n\n".join(t for t in (self.extra, self.text) if t)
         if not body:
             return
-        x = self.w.winfo_rootx() + 16
-        y = self.w.winfo_rooty() + self.w.winfo_height() + 4
-        self.tip = tk.Toplevel(self.w)
-        self.tip.wm_overrideredirect(True)
-        self.tip.wm_geometry(f"+{x}+{y}")
-        tk.Label(self.tip, text=body, background="#ffffe0", relief="solid",
-                 borderwidth=1, justify="left", padx=6, pady=3).pack()
+        try:
+            if not self.w.winfo_viewable():
+                return
+            Tip.hide_all()
+            tw = tk.Toplevel(self.w)
+            tw.withdraw()
+            tw.wm_overrideredirect(True)
+            tk.Label(tw, text=body, background="#ffffe0", relief="solid", borderwidth=1, justify="left",
+                     padx=6, pady=3, wraplength=int(self.w.winfo_fpixels("5.5i"))).pack()
+            tw.update_idletasks()
+            sw, sh = self.w.winfo_screenwidth(), self.w.winfo_screenheight()
+            tw_w, tw_h = tw.winfo_reqwidth(), tw.winfo_reqheight()
+            x = self.w.winfo_rootx() + 16
+            y = self.w.winfo_rooty() + self.w.winfo_height() + 4
+            if x + tw_w > sw - 4:
+                x = max(0, sw - tw_w - 4)
+            if y + tw_h > sh - 4:
+                y = max(0, self.w.winfo_rooty() - tw_h - 4)
+            tw.wm_geometry(f"+{x}+{y}")
+            tw.deiconify()
+            self.tip = tw
+            Tip._shown = self
+        except tk.TclError:
+            self.tip = None
 
     def _hide(self, _=None):
+        self._cancel()
         if self.tip:
-            self.tip.destroy()
+            try:
+                self.tip.destroy()
+            except tk.TclError:
+                pass
             self.tip = None
+        if Tip._shown is self:
+            Tip._shown = None
+
+    @classmethod
+    def hide_all(cls, quiet=0.0):
+        """收起顯示中與等待中的提示框；quiet＞0 時這段時間內不彈出（捲動中）。"""
+        if quiet:
+            cls._quiet_until = time.monotonic() + quiet
+        for t in (cls._shown, cls._pending):
+            if t is not None:
+                t._hide()
+
+
+_DEFAULT_RE = re.compile(r"預設\s*([^\s，,。；｜）)=＝]+)")
+
+
+def short_desc(text, limit=40):
+    """一行短說明：取第一句（太長再切到第一個分號）；原文有「預設 X」就補在後面。"""
+    t = (text or "").split("\n")[0].strip()
+    first = t.split("。")[0].strip()
+    if len(first) > limit:
+        first = first.split("；")[0].strip()
+    m = _DEFAULT_RE.search(t)
+    if m and "預設" not in first:
+        first += f"（預設 {m.group(1)}）"
+    return first
 
 
 def parse_port(value):
@@ -1007,6 +1338,11 @@ def http_post(path, obj, timeout=5, port=None):
         return {"_err": str(e)}
 
 
+LOG_VIEW_MAX = 3000          # 日誌畫面最多保留幾行（完整內容在 logs/）
+RESTART_LIMIT = (3, 600)     # 崩潰自動重啟：600 秒內最多 3 次
+_MODE_NAMES = {"normal": "Normal", "dspark": "投機解碼"}
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -1017,449 +1353,706 @@ class App:
         self._engine_widgets = []   # [(欄位 key, widget, Tip, 原本 state)]：EXL3 時變灰／加說明
         self._active_lora_path = None
         self._lora_restart_note = None
+        self._applying = True       # 程式自己填欄位時為 True：不算使用者改動
+        self._dirty = False
+        self._has_profile = False
+        self._cur_key, self._cur_path = "", ""
+        self._baseline = None
+        self._restart_times = []
+        self._restart_after = None
+        self._scroll_canvases = []
+        self._key_labels = {}
+        self._desc_labels = []
+        self.external_pid = None    # 非本 UI 啟動、但被接管的 server PID
+        self._external_kill_allowed = False
         root.title(f"llama-server 控制台 — {BASE}")
-        # 視窗自適應螢幕：你的工作區只有 1280x649，寫死 900x700 會把日誌擠出畫面
+        # 螢幕縮放比例（程式宣告支援高 DPI 後，像素尺寸照比例放大）
+        try:
+            self._f = max(1.0, float(root.winfo_fpixels("1i")) / 96.0)
+        except (tk.TclError, ValueError):
+            self._f = 1.0
+        try:
+            _df = tkfont.nametofont("TkDefaultFont")
+            self._wheel_step = 3 * _df.metrics("linespace")
+            self._bold = tkfont.Font(root=root, **dict(_df.actual(), weight="bold"))
+        except (tk.TclError, RuntimeError):
+            self._wheel_step = int(60 * self._f)
+            self._bold = ("", 9, "bold")
         _sw, _sh = root.winfo_screenwidth(), root.winfo_screenheight()
-        _w = max(760, min(1000, _sw - 120))
-        _h = max(460, min(800, _sh - 110))
+        _w = min(int(860 * self._f), _sw - 40)
+        _h = min(int(680 * self._f), _sh - int(70 * self._f))
         root.geometry(f"{_w}x{_h}")
         if root.winfo_x() <= 1 and root.winfo_y() <= 1:      # 沒被指定位置才置中
-            root.geometry(f"+{max(0, (_sw - _w) // 2)}+{max(0, (_sh - _h) // 3)}")
-        root.minsize(720, 440)
+            root.geometry(f"+{max(0, (_sw - _w) // 2)}+{max(0, (_sh - _h) // 4)}")
+        root.minsize(int(640 * self._f), int(420 * self._f))
+        try:
+            self._bg = ttk.Style().lookup("TFrame", "background") or None
+        except tk.TclError:
+            self._bg = None
 
-        # --- 版面骨架：上半「設定區」可上下滾動；下半「日誌」固定，不被設定長度擠壓 ---
+        self._build_vars()
+        # 上半部（模型卡＋常用設定）整塊一起捲動；分隔線可以把日誌拉到幾乎整個視窗
         pane = ttk.PanedWindow(root, orient="vertical")
-        pane.pack(fill="both", expand=True)
-        _top = ttk.Frame(pane)
-        pane.add(_top, weight=3)
-        self._canvas = tk.Canvas(_top, highlightthickness=0, height=240)
-        self._vsb = ttk.Scrollbar(_top, orient="vertical", command=self._canvas.yview)
-        self._canvas.configure(yscrollcommand=self._vsb.set)
-        self._vsb.pack(side="right", fill="y")
-        self._canvas.pack(side="left", fill="both", expand=True)
-        inner = ttk.Frame(self._canvas)
-        self._inner = inner
-        self._win = self._canvas.create_window((0, 0), window=inner, anchor="nw")
-        inner.bind("<Configure>", lambda _e: self._sync_scroll())
-        self._canvas.bind("<Configure>", self._on_canvas_resize)
+        pane.pack(fill="both", expand=True, pady=(2, 0))
+        self.pane = pane
+        top = ttk.Frame(pane)
+        pane.add(top, weight=1)
+        _cv, self._top_inner = self._scroll_area(top)
+        self._build_model_card(self._top_inner)
+        self._build_common(self._top_inner)
+        bot = ttk.Frame(pane)
+        pane.add(bot, weight=1)
+        ttk.Separator(bot).pack(fill="x", padx=4)
+        self._build_toolbar(bot)          # 啟動列固定在日誌上緣
+        self._build_log(bot)
+        self._build_adv_window()
+        self._apply_engine_ui()
+        self._apply_exdram()
 
-        # Jinja 聊天模板開關（widget 建在下方「啟動設定」；先建變數讓模型狀態列能參考）
-        self.jinja = tk.BooleanVar(value=True)
+        # 所有數值欄位都吃全形輸入（中文 IME 打 "." 會送成 "。"）
+        for _v in (self.ctx, self.ngl, self.ngld, self.rbud, self.port, *self.adv.values()):
+            attach_numeric(_v)
+        # 程式預設值（沒存過設定的模型就用這份）
+        self._defaults = self._collect_profile()
+        self._adv_defaults = {k: v.get() for k, v in self.adv.items()}
 
-        # --- 模型選擇（主模型 / 草稿模型 DF）---
-        mdf = ttk.LabelFrame(inner, text="模型（主模型 / 草稿模型）")
-        mdf.pack(fill="x", padx=10, pady=(8, 0))
+        # 讀設定（profiles.json；第一次會從舊版 presets.json／ui-settings.json 轉換）
+        self._store, _note = load_store()
+        if _note:
+            self._log(_note)
+        for _n in self._pending_notes:
+            self._log(_n)
+        _port = self._store["global"].get("port")
+        if isinstance(_port, str) and _port.strip():
+            self.port.set(_port.strip())
+        _last = self._store.get("last_model") or ""
+        _hit = self._label_for(_last) if _last else ""
+        if _hit:
+            self.model.set(_hit)
+        self._load_model_profile(self.model_path(), quiet=True)
+        self._tpl_refresh_ui()
 
-        row1 = ttk.Frame(mdf)
-        row1.pack(fill="x")
+        # 狀態列跟著這些欄位重算
+        for _v in (self.drafter, self.mode, self.jinja, self.runtime, self.adv["vision"]):
+            _v.trace_add("write", lambda *_a: self._sync_model_status())
+        for _v in (self.ctx, self.ctk, self.ctv, self.adv["parallel"]):
+            _v.trace_add("write", lambda *_a: self._sync_model_status() if self.is_exl3() else None)
+        for _key in [x[0] for x in llm_exl3.PLACEMENT_FIELDS] + ["exl3_embd", "exl3_runtime"] + list(llm_exl3.ACCEL_KEYS):
+            if _key in self.adv:
+                self.adv[_key].trace_add("write", lambda *_a: self._apply_exdram())
+        self.model.trace_add("write", self._on_model_change)
+        for _v in self._persist_vars():
+            _v.trace_add("write", self._mark_dirty)
+        for _v in self.adv.values():
+            _v.trace_add("write", self._refresh_adv_summary)
+        self._applying = False
+        self._update_dirty()
+        self._refresh_adv_summary()
+        for _cv, _inner, _sb in self._scroll_canvases:
+            self._bind_wheel(_inner, _cv)
+            self._bind_wheel(_cv, _cv)
+            self._bind_wheel(_sb, _cv)
+        self._restore_window()
+        self.root.after_idle(self._restore_sash)
+
+        # 所有輸入框都接上「IME 吞按鍵」的補救（char 為空時依 keysym 補回小數點等）
+        bind_numeric_tree(root)
+        self.root.bind_all("<MouseWheel>", self._on_wheel_any, add="+")
+        self.root.after(100, self._drain_ui_events)
+        self.root.after(1500, self._poll)
+        self.root.after(300, self._startup_scan)
+        self.root.after(2000, self._prune_logs_tick)
+        # 關閉視窗時自動收掉自己啟動的 server，避免留下孤兒
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+    # ---------- 變數 ----------
+    def _build_vars(self):
+        self._pending_notes = [f"[模型] 檔案已不存在，移出清單：{x}\n" for x in prune_missing_registry()]
         self._models = build_model_list()                # [(顯示, 路徑, 來源, 附加)]
         self._model_map = {d: p for d, p, _src, _e in self._models}
         self.model = tk.StringVar(value=self._models[0][0] if self._models else "")
-        ttk.Label(row1, text="主模型").pack(side="left", padx=(6, 4))
-        self.cb_model = ttk.Combobox(row1, textvariable=self.model, width=46, state="readonly",
-                                     values=[d for d, _p, _s, _e in self._models])
-        self.cb_model.pack(side="left", padx=4, pady=6)
-        Tip(self.cb_model, "要載入的主模型檔。\n自動掃描 LLM-MODELS/ 的 *.gguf，"
-                           "再加上你手動添加的模型（記在 models.json）。\n"
-                           "草稿模型（DF）請用下面那一排選。\n改完要按「■ 停止」再「▶ 啟動」才生效。")
-        b_add = ttk.Button(row1, text="➕ 添加模型", command=lambda: self._add_model("main"))
-        b_add.pack(side="left", padx=2, pady=6)
-        Tip(b_add, "手動添加任意位置的 .gguf 主模型（存進 models.json，重開仍在）。\n"
-                   "檔案不在本資料夾時會問你要不要複製一份進來\n（推薦：原檔之後搬動或刪除都不影響）")
-        b_ref = ttk.Button(row1, text="⟳ 重掃", command=self._refresh_models)
-        b_ref.pack(side="left", padx=2, pady=6)
-        Tip(b_ref, "重新掃描模型清單（往資料夾丟了新 .gguf 之後可按）")
-
-        row2 = ttk.Frame(mdf)
-        row2.pack(fill="x")
-        ttk.Label(row2, text="草稿模型（DF）").pack(side="left", padx=(6, 4))
         self._drafters, self._drafter_map = build_drafter_list()
         self.drafter = tk.StringVar(value=self._drafters[0])
-        self.cb_drafter = ttk.Combobox(row2, textvariable=self.drafter, width=46, state="readonly",
-                                       values=self._drafters)
-        self.cb_drafter.pack(side="left", padx=4, pady=(0, 6))
-        Tip(self.cb_drafter, "投機解碼用的草稿模型（DF / DSpark / MTP）。\n"
-                             "「自動」＝先依主模型家族配對外掛草稿模型；配不到時，\n"
-                             "        若主模型本身內建 MTP（nextn_predict_layers），會自動改用內建 MTP。\n"
-                             "「不使用外掛 DF」＝不用外掛檔，直接用主模型自己的內建 MTP。\n"
-                             "--spec-type 依檔名自動判斷（mtp / dflash / dspark / eagle）。\n"
-                             "只在模式選「投機解碼」時才生效；按「💾 儲存參數」後會記住（下次開啟還在）。")
-        b_dadd = ttk.Button(row2, text="➕ 添加 DF", command=lambda: self._add_model("drafter"))
-        b_dadd.pack(side="left", padx=2, pady=(0, 6))
-        Tip(b_dadd, "手動添加草稿模型（DF）：可以是任何位置的 .gguf，會存進 models.json。\n"
-                    "加好後就會出現在左邊的「草稿模型（DF）」下拉選單。")
-        b_del = ttk.Button(row2, text="🗑 刪除", command=self._delete_model)
-        b_del.pack(side="left", padx=2, pady=(0, 6))
-        Tip(b_del, "刪除「手動添加」的項目（主模型或草稿模型）：可只從清單移除，或連檔案一起刪。\n"
-                   "自動掃描到的模型不能在這裡刪，避免誤刪檔案。")
-        self.lbl_model = ttk.Label(mdf, text="", foreground="#666")
-        self.lbl_model.pack(anchor="w", padx=8, pady=(2, 6))
-
-        def _resolve_drafter(mp=None):
-            """回傳 (草稿路徑 or None, spec or None, 來源說明)。"""
-            sel = self._drafter_map.get(self.drafter.get(), "")
-            if sel == "-":
-                return None, None, "已指定不使用"
-            mp = mp or self.model_path()
-            if sel and draft_format_ok(mp, sel):
-                return sel, spec_for_drafter(sel, self._model_extra(sel)), "手動指定"
-            if sel:                              # 選的草稿格式不符：不改選單，啟動時改用自動配對
-                dr, spec = guess_drafter(mp, self._model_extra(mp))
-                return (dr, spec, "所選草稿格式不符，啟動時改用自動配對") if dr else \
-                       (None, None, "所選草稿格式不符，自動配對也找不到")
-            dr, spec = guess_drafter(mp, self._model_extra(mp))
-            return (dr, spec, "自動配對") if dr else (None, None, "自動配對：找不到")
-
-        self._resolve_drafter = _resolve_drafter
-        # 供模板方法（_tpl_bind/_tpl_unbind）在綁定後刷新模型資訊列
-        self._sync_model_fn = None
-
-        def _sync_model(*_a):
-            self._apply_engine_ui()
-            p = self.model_path()
-            if not os.path.exists(p):
-                self.lbl_model.config(text="!! 找不到這個模型檔", foreground="#b00")
-                return
-            _dsel = self._drafter_map.get(self.drafter.get(), "")
-            # 草稿和主模型不同格式（EXL3／GGUF 不能混用）：只提示，選單保留原選擇（才能在這裡刪掉殘留項目）
-            _fmt_warn = "" if draft_format_ok(p, _dsel) else (
-                f"｜⚠ 草稿 {os.path.basename(_dsel)} 不是{'EXL3 資料夾' if llm_exl3.is_exl3(p) else ' GGUF 檔'}，"
-                "跟這個主模型不能搭；啟動時改用自動配對")
-            if llm_exl3.is_exl3(p):
-                _st = self._exl3_status(p)
-                if _fmt_warn:
-                    _st = {"text": _st["text"] + _fmt_warn, "foreground": "#b70"}
-                self.lbl_model.config(**_st)
-                return
-            dr, spec, how = _resolve_drafter(p)
-            gib = os.path.getsize(p) / 2 ** 30
-            warn = ""
-            if "gemma" in os.path.basename(p).lower() and not self.jinja.get():
-                warn = "｜⚠ Gemma 需要 Jinja 聊天模板，請勾選 --jinja"
-            _arch = gguf_arch(p)
-            _allow = RUNTIME_ARCH.get(_arch)
-            if _allow is not None:
-                _sd = getattr(self, "runtime", None)
-                if _sd is not None and os.path.basename(self.server_dir()).lower() not in _allow:
-                    if _allow:
-                        _hint = ("只有 llama-official/ 這套執行檔載得動，請把上面的「執行檔」切過去"
-                                 if len(RUNTIMES) > 1 else
-                                 "llama-official/ 才載得動（請確認 RUNTIMES/llama-official/ 存在）")
-                    else:
-                        _hint = (("目前兩套執行檔都不支援" if len(RUNTIMES) > 1
-                                  else "目前這套執行檔不支援") + "，按啟動會直接失敗")
-                    warn += "｜⚠ 這顆模型是 " + _arch + " 架構：" + _hint
-            warn += _fmt_warn
-            _vis = self.adv["vision"].get() if hasattr(self, "adv") else "off"
-            if _vis in ("gpu", "ram"):
-                _mm = find_mmproj(p)
-                warn_v = "" if _mm else "｜⚠ 視覺：找不到配這顆模型的 mmproj 檔 → 只聊文字"
-                if _mm:
-                    warn_v = f"｜視覺：{'顯卡' if _vis == 'gpu' else 'RAM'}（{os.path.basename(_mm)}）"
-                warn_vis = warn_v
-            else:
-                warn_vis = ""
-            if dr and not os.path.exists(dr):
-                warn += "｜⚠ 指定的草稿模型檔不存在"
-            elif dr:
-                _mm = drafter_mismatch(p, dr)
-                if _mm:
-                    warn += "｜⚠ " + _mm
-            _mode = getattr(self, "mode", None)
-            if _mode is not None and _mode.get() != "dspark":
-                _sel = self._drafter_map.get(self.drafter.get(), "")
-                if _sel and _sel != "-":
-                    warn += "｜⚠ 目前是 Normal 模式，這個 DF 不會生效（要切「投機解碼」）"
-            if dr:
-                txt = f"✅ {gib:.2f} GiB｜DF：{os.path.basename(dr)}（{spec}）｜{how}"
-            elif self.drafter.get() == self._drafters[1]:
-                if _mode is not None and _mode.get() == "dspark":
-                    _nl = gguf_mtp_layers(p)
-                    txt = (f"✅ {gib:.2f} GiB｜不使用外掛 DF → 主模型內建 MTP"
-                           f"（nextn_predict_layers={_nl}）") if _nl > 0 else \
-                          (f"✅ {gib:.2f} GiB｜不使用外掛 DF，且主模型沒有內建 MTP"
-                           f"→ 純主模型解碼")
-                else:
-                    txt = f"✅ {gib:.2f} GiB｜不使用草稿模型 → 純主模型解碼（Normal）"
-            else:
-                _nl = gguf_mtp_layers(p)
-                if _mode is not None and _mode.get() == "dspark" and _nl > 0:
-                    txt = (f"✅ {gib:.2f} GiB｜自動配對沒有外掛草稿 → 用主模型內建 MTP"
-                           f"（nextn_predict_layers={_nl}）")
-                else:
-                    txt = f"✅ {gib:.2f} GiB｜找不到可搭配的草稿模型 → 投機解碼會自動改用 Normal"
-            self.lbl_model.config(text=txt + warn_vis + warn, foreground="#b70" if (warn or "⚠" in warn_vis) else "#2a7")
-
-        self.model.trace_add("write", _sync_model)
-        self.drafter.trace_add("write", _sync_model)
-        self._sync_model_fn = _sync_model
-        _sync_model()
-
-        # --- 設定區 ---
-        # B：「更多設定」開關移到整區最上面，視窗再矮也一定看得到（原本在最下面，
-        #    小視窗時會落在折線以下，使用者以為「沒有這個功能」）。
-        _bar = ttk.Frame(inner)
-        _bar.pack(fill="x", padx=10, pady=(8, 0))
-        self.more = tk.BooleanVar(value=False)
-        self.btn_more = ttk.Button(_bar, text="▸ 更多設定（KV 型別／思考模式／思考預算／MoE 放 CPU 層數／視覺）",
-                                   command=self._toggle_more)
-        self.btn_more.pack(side="left")
-
-        cfg = ttk.LabelFrame(inner, text="啟動設定")
-        cfg.pack(fill="x", padx=10, pady=(4, 8))
-        cfg.columnconfigure(1, weight=1)
-
-        # 不常改的項目收進可折疊區塊（預設收合，讓日誌拿得到高度）
-        advf = ttk.Frame(cfg)
-        advf.grid(row=5, column=0, columnspan=3, sticky="ew")
-        # 空間不足時：讓「說明欄」(column 2) 承擔壓縮，輸入欄位 (column 1) 保留固定寬度。
-        # （若把 weight 放在 column 1，Tk 會優先把它壓成 0 寬 → 輸入框整排消失）
-        advf.columnconfigure(1, weight=0, minsize=110)
-        advf.columnconfigure(2, weight=1)
-        self.advf = advf
-
-        ttk.Label(cfg, text="模式").grid(row=0, column=0, sticky="w", padx=6, pady=4)
+        self.runtime = tk.StringVar(value=RUNTIMES[0][0] if RUNTIMES else "")
         self.mode = tk.StringVar(value="dspark")
-        mf = ttk.Frame(cfg)
-        mf.grid(row=0, column=1, sticky="w")
-        for val, lab in [("normal", "Normal（只用主模型）"),
-                         ("dspark", "投機解碼（草稿模型 DF）")]:
-            rb = ttk.Radiobutton(mf, text=lab, value=val, variable=self.mode)
-            rb.pack(side="left", padx=4)
-            Tip(rb, "只用主模型解碼，最單純、最省資源" if val == "normal"
-                    else "投機解碼：DF 選「自動」＝先配外掛草稿模型（同家族才配，如 gemma→mtp）；\n"
-                         "自動配不到時，若主模型自己內建 MTP（nextn_predict_layers）就自動改用內建 MTP。\n"
-                         "DF 選「不使用外掛 DF」＝直接鎖定用主模型內建 MTP。\n"
-                         "兩者都沒有時，會以純主模型解碼啟動並在日誌提醒")
-        # 模式切換時同步更新模型狀態列（DF 在 Normal 模式下不會生效的提醒）
-        self.mode.trace_add("write", lambda *_a: _sync_model())
-
-        ttk.Label(cfg, text="Context").grid(row=1, column=0, sticky="w", padx=6, pady=4)
         self.ctx = tk.StringVar(value="65536")
-        cb_ctx = ttk.Combobox(cfg, textvariable=self.ctx, width=10,
-                              values=["4096", "8192", "16384", "32768", "65536", "131072"])
-        cb_ctx.grid(row=1, column=1, sticky="w")
-        self._engine_reg("ctx", cb_ctx, Tip(cb_ctx, "每一路各自可使用的 token 容量。\n總 KV 容量＝Context × 同時生成數。\n增加路數不會縮減每路 Context；改動後重新啟動 server。"))
-        ttk.Label(cfg, text="每路可使用的 token 數；總 KV 容量＝Context × 同時生成數",
-                  foreground="#666").grid(row=1, column=2, sticky="w", padx=6)
-
-        # GPU 層數（-ngl / -ngld）
-        ttk.Label(cfg, text="-ngl 主模型層數").grid(row=2, column=0, sticky="w", padx=6, pady=4)
         self.ngl = tk.StringVar(value="all")
-        _cb_ngl = ttk.Combobox(cfg, textvariable=self.ngl, width=10,
-                               values=["all", "auto", "999", "64", "48", "32"])
-        _cb_ngl.grid(row=2, column=1, sticky="w")
-        self._engine_reg("ngl", _cb_ngl)
-        ttk.Label(cfg, text="主模型放 GPU 的層數；all／auto = 不指定，由 llama.cpp 依顯存自動決定（填數字＝強制指定）",
-                  foreground="#666").grid(row=2, column=2, sticky="w", padx=6)
-
-        ttk.Label(cfg, text="-ngld draft 層數").grid(row=3, column=0, sticky="w", padx=6, pady=4)
         self.ngld = tk.StringVar(value="all")
-        _cb_ngld = ttk.Combobox(cfg, textvariable=self.ngld, width=10,
-                                values=["all", "auto", "999", "32", "16", "0"])
-        _cb_ngld.grid(row=3, column=1, sticky="w")
-        self._engine_reg("ngld", _cb_ngld)
-        ttk.Label(cfg, text="草稿模型放 GPU 的層數（僅 DSpark 生效；all／auto = 交給 llama.cpp 自動）",
-                  foreground="#666").grid(row=3, column=2, sticky="w", padx=6)
-
-        # KV cache 型別（-ctk / -ctv）
-        ttk.Label(advf, text="KV 型別 K / V").grid(row=0, column=0, sticky="w", padx=6, pady=4)
-        kvf = ttk.Frame(advf)
-        kvf.grid(row=0, column=1, sticky="w")
         self.ctk = tk.StringVar(value="q4_0")
         self.ctv = tk.StringVar(value="q4_0")
-        self._kv_boxes = []
-        for _i, _var in enumerate((self.ctk, self.ctv)):
-            if _i:
-                ttk.Label(kvf, text="/").pack(side="left", padx=4)
-            _cb = ttk.Combobox(kvf, textvariable=_var, width=6, state="readonly", values=KV_GGUF)
-            _cb.pack(side="left")
-            self._kv_boxes.append(_cb)
-        ttk.Label(cfg, text="KV 快取壓縮格式：q4_0 最省、f16 最精確；EXL3 另有 q3／q2（例：K q4_0＋V q2）",
-                  foreground="#666").grid(row=0, column=2, sticky="w", padx=6)
-
-        # --- 進階取樣參數變數（本區的 MoE 欄位與「⚙ 進階取樣設定」視窗共用同一個 dict）---
+        self.rbud = tk.StringVar(value="-1")
+        self.fa = tk.BooleanVar(value=True)
+        self.nkvo = tk.BooleanVar(value=False)
+        self.think = tk.StringVar(value="auto")
+        self.jinja = tk.BooleanVar(value=True)
+        self.port = tk.StringVar(value=str(PORT))
+        # 設定欄位：空字串＝不送出（用 llama.cpp 內建預設）
         self.adv = {}
         for _r in ADV_CORE:
             self.adv[_r[1]] = tk.StringVar(value=_r[4])
-        for _r in ADV_OPT:
-            self.adv[_r[1]] = tk.StringVar(value="")   # 空 = 不送出該參數
-        for _r in ADV_SPEC:
-            self.adv[_r[1]] = tk.StringVar(value="")   # 空 = 不送出（用 llama.cpp 預設）
-        self.adv["sngram"] = tk.StringVar(value="")    # 附加 n-gram 草稿；空 = 不用
-        for _r in ADV_NGRAM + ADV_CACHE:
-            self.adv[_r[1]] = tk.StringVar(value="")   # 空 = 不送出（用 llama.cpp 預設）
-        self.adv["chattpl"] = tk.StringVar(value="")   # --chat-template-file；空 = 用模型內建模板
-        for _r in ADV_MOE:
-            self.adv[_r[1]] = tk.StringVar(value="")   # 空 = 不送出（全部照 -ngl 放 GPU）
-        for _r in ADV_LOAD:
-            self.adv[_r[1]] = tk.StringVar(value="")   # 空 = 不送出（用 llama.cpp 預設）
-        for _r in ADV_LORA:
-            self.adv[_r[1]] = tk.StringVar(value="")   # 空 = 不送出
-        for _r in ADV_EXTRA:
-            self.adv[_r[1]] = tk.StringVar(value="")   # 空 = 不送出
-        # 思考強度（--reasoning-effort）：有專屬 UI，但共用 adv 字典（模板/存檔才會一起記）
-        self.adv["rea_effort"] = tk.StringVar(value="")
-        # LoRA 強度（scale）：非命令列旗標，改用啟動後 POST /lora-adapters 套用
-        # （--lora-scaled 的 FNAME:SCALE 格式在 Windows 會與磁碟機代號 "D:" 衝突）
-        self.adv["lora_scale"] = tk.StringVar(value="")
-        # EXL3 視覺塔（--vision off/gpu/ram）：放 adv 字典，設定記憶與模板會一起存
+        for _group in (ADV_OPT, ADV_SPEC, ADV_NGRAM, ADV_CACHE, ADV_MOE, ADV_LOAD, ADV_LORA, ADV_EXTRA):
+            for _r in _group:
+                self.adv[_r[1]] = tk.StringVar(value="")
+        for _k in ("sngram", "chattpl", "rea_effort", "lora_scale", "exl3_embd", "exl3_runtime",
+                   "hip_nograph", "auto_restart"):
+            self.adv[_k] = tk.StringVar(value="")
         self.adv["vision"] = tk.StringVar(value="off")
         for _key, _label, _help in llm_exl3.PLACEMENT_FIELDS:
             self.adv[_key] = tk.StringVar(value="")
-        self.adv["exl3_embd"] = tk.StringVar(value="")
-        # EXL3 進階（runtime 選擇＋加速／快取／草稿）：空字串＝預設行為，模板缺值時也安全
-        self.adv["exl3_runtime"] = tk.StringVar(value="")
         for _key, *_rest in llm_exl3.ACCEL_FIELDS:
             self.adv[_key] = tk.StringVar(value="")
         self.adv["parallel"] = tk.StringVar(value="2")
-        # Context／KV 型別／路數改動 → EXL3 狀態列重算預估顯存
-        for _v in (self.ctx, self.ctk, self.ctv, self.adv["parallel"]):
-            _v.trace_add("write", lambda *_a: self._sync_model_fn() if self._sync_model_fn and self.is_exl3() else None)
-        ttk.Label(cfg, text="同時生成數").grid(row=4, column=0, sticky="w", padx=6, pady=4)
-        self.cb_parallel = ttk.Combobox(cfg, textvariable=self.adv["parallel"], width=10,
-                                       state="readonly", values=[str(n) for n in range(1, 9)])
-        self.cb_parallel.grid(row=4, column=1, sticky="w")
-        ttk.Label(cfg, text="預設 2 路；各路保留完整 Context，主模型與草稿各載一份",
-                  foreground="#666").grid(row=4, column=2, sticky="w", padx=6)
-        Tip(self.cb_parallel, "真正同時生成的請求數（1～8）。\n"
-                              "Context 是每路容量，例如 65536 × 2 路＝總 KV 131072 token。\n"
-                              "各路有獨立的對話狀態，模型權重共用；較多路數會使用更多快取與暫存。\n"
-                              "按「💾 儲存參數」可記住；改動後重新啟動 server 套用。")
+        self.raw_view = tk.BooleanVar(value=False)
+        self._raw_view = False
+        self.raw_view.trace_add("write", lambda *_a: setattr(self, "_raw_view", bool(self.raw_view.get())))
 
-        # 思考模式（-rea auto/on/off）：本 build 官方預設就是 auto
-        ttk.Label(advf, text="思考模式（-rea）").grid(row=1, column=0, sticky="w", padx=6, pady=4)
-        self.think = tk.StringVar(value="auto")
-        _cb_rea = ttk.Combobox(advf, textvariable=self.think, width=10, state="readonly",
-                               values=["auto", "on", "off"])
-        _cb_rea.grid(row=1, column=1, sticky="w")
-        ttk.Label(advf, text="auto＝依 chat template 自動偵測（llama.cpp 預設）\n"
-                             "on＝強制思考｜off＝跳過思考直接回答（通常快很多）",
-                  foreground="#666", justify="left", wraplength=430).grid(
-            row=1, column=2, sticky="w", padx=6)
-        Tip(_cb_rea, "旗標：-rea / --reasoning [on|off|auto]\n"
-                     "本 build 官方預設是 auto（依模型的 chat template 決定要不要思考）。\n"
-                     "on＝一定先思考再回答；off＝跳過思考直接回答（通常快很多）。")
+    def _persist_vars(self):
+        """會存進「這顆模型的設定」的變數（加上全域的埠）。"""
+        return [self.mode, self.ctx, self.ngl, self.ngld, self.ctk, self.ctv, self.rbud,
+                self.fa, self.nkvo, self.think, self.jinja, self.port, self.runtime,
+                self.drafter] + list(self.adv.values())
 
-        # 思考強度（--reasoning-effort）：交給 chat template 的「用力程度」
-        # 可自由輸入的下拉（有些模型自訂層級名稱，所以不鎖死）
-        ttk.Label(advf, text="思考強度（--reasoning-effort）").grid(
-            row=2, column=0, sticky="w", padx=6, pady=4)
-        _cb_eff = ttk.Combobox(advf, textvariable=self.adv["rea_effort"], width=10,
-                               values=["default", "minimal", "low", "medium", "high", "xhigh", "max"])
-        _cb_eff.grid(row=2, column=1, sticky="w")
-        ttk.Label(advf, text="default＝沿用 chat template 自己的預設（官方預設值）\n"
-                             "★ 只有 chat template 認得 reasoning_effort 的模型才有效，其他會忽略",
-                  foreground="#666", justify="left", wraplength=430).grid(
-            row=2, column=2, sticky="w", padx=6)
-        Tip(_cb_eff, "旗標：--reasoning-effort LEVEL（無簡寫）\n"
-                     "官方預設值：default（＝不指定，由模型 chat template 決定）。\n"
-                     "可填 default / minimal / low / medium / high / xhigh / max，\n"
-                     "也可自由輸入其他值（少數模型模板有自訂層級）。\n"
-                     "留空＝完全不送這個參數。\n"
-                     "★ 它跟「思考預算」不同：這一項是語意層級，預算是硬性 token 上限。")
+    # ---------- 啟動列 ----------
+    def _build_toolbar(self, parent):
+        """啟動列：固定在日誌上緣；上面的設定怎麼捲、分隔線怎麼拉都看得到。"""
+        bar = ttk.Frame(parent)
+        bar.pack(fill="x", padx=8, pady=(6, 2))
+        self.btn_start = ttk.Button(bar, text="▶ 啟動", command=self.start)
+        self.btn_start.pack(side="left", padx=(0, 4))
+        Tip(self.btn_start, "啟動 server（會先檢查埠與殘留程序）。\n用的是畫面上目前的設定，不必先儲存。")
+        self.btn_stop = ttk.Button(bar, text="■ 停止", command=self.stop, state="disabled")
+        self.btn_stop.pack(side="left", padx=4)
+        Tip(self.btn_stop, "終止本 UI 啟動的 server 並釋放埠")
+        self.btn_web = ttk.Button(bar, text="🌐 開網頁", command=self.open_web)
+        self.btn_web.pack(side="left", padx=4)
+        Tip(self.btn_web, "用獨立小視窗開 llama-server 內建網頁（Chromium --app 模式＋獨立 profile、不載擴充功能）。\n"
+                          "找不到 Chrome/Edge 時改用系統預設瀏覽器。")
+        self.lbl = ttk.Label(bar, text="狀態：未執行", foreground="#b00")
+        self.lbl.pack(side="left", padx=(14, 6))
+        self.lbl_speed = ttk.Label(bar, text="", foreground="#06c")
+        self.lbl_speed.pack(side="right", padx=4)
 
-        # 思考預算（--reasoning-budget）
-        ttk.Label(advf, text="思考預算（--reasoning-budget）").grid(row=3, column=0, sticky="w", padx=6, pady=4)
-        self.rbud = tk.StringVar(value="-1")
-        _cb_rbud = ttk.Combobox(advf, textvariable=self.rbud, width=10,
-                                values=["-1", "0", "64", "128", "256", "512", "1024", "2048", "4096"])
-        _cb_rbud.grid(row=3, column=1, sticky="w")
-        self._engine_reg("rbud", _cb_rbud)
-        ttk.Label(advf, text="限制思考長度，越小回覆越快｜0＝立即結束思考（官方語意）",
-                  foreground="#666").grid(row=3, column=2, sticky="w", padx=6)
+    # ---------- 模型卡：主模型／草稿／執行檔／模式／設定儲存／參數模板 ----------
+    def _build_model_card(self, parent):
+        card = ttk.LabelFrame(parent, text="模型（每顆模型各自記住一份完整設定）")
+        card.pack(fill="x", padx=8, pady=(6, 0))
+        card.columnconfigure(1, weight=1)
 
-        # MoE 權重放置（-ncmoe / -ncffn）：只在主模型是 MoE 時有意義
-        # 用自由輸入（不用下拉）：可填範圍隨模型而異，寫死預設值會誤導
-        ttk.Label(advf, text="MoE 放 CPU 層數 (-ncmoe)").grid(
-            row=4, column=0, sticky="w", padx=6, pady=4)
-        self.ncmoe = ttk.Entry(advf, textvariable=self.adv["ncmoe"], width=12)
-        self.ncmoe.grid(row=4, column=1, sticky="w")
-        _moef = ttk.Frame(advf)
-        _moef.grid(row=4, column=2, sticky="w", padx=6)
-        ttk.Label(_moef, text="顯卡快取 MiB").pack(side="left")
-        self.moecache = ttk.Entry(_moef, textvariable=self.adv["moecache"], width=8)
-        self.moecache.pack(side="left", padx=(4, 8))
-        ttk.Label(_moef, text="預填批次").pack(side="left")
-        self.ubatch = ttk.Entry(_moef, textvariable=self.adv["ubatch"], width=6)
-        self.ubatch.pack(side="left", padx=(4, 8))
-        ttk.Label(_moef, text="N＝前 N 層專家放 RAM｜all＝全部放 RAM（--cpu-moe）\n"
-                              "快取：常用專家複製到顯卡（用原本放專家的顯存，搭配 all 最有效）",
-                  foreground="#666", justify="left", wraplength=400).pack(side="left")
-        self._engine_reg("ncmoe", self.ncmoe, Tip(self.ncmoe, "旗標：--n-cpu-moe N（簡寫 -ncmoe）；填 all 送 --cpu-moe\n"
-                        "把「前 N 層」的 MoE 專家權重留在系統 RAM，其餘層照 -ngl 放 GPU。\n"
-                        "用途：顯存不夠時少放幾層專家上卡，避免爆 VRAM（生成會變慢）。\n"
-                        "可填 0 到主模型的層數為止（層數看模型 header 的 block_count）；all＝全部專家放 RAM。\n"
-                        "留空＝完全不送這個參數（llama.cpp 預設行為）。"))
-        self._engine_reg("moecache", self.moecache, Tip(self.moecache, "旗標：--moe-cache-mib N\n" + ADV_MOE[1][3]))
-        self._engine_reg("ubatch", self.ubatch, Tip(self.ubatch, "旗標：--ubatch-size N（簡寫 -ub）\n" + ADV_MOE[2][3]))
+        ttk.Label(card, text="主模型").grid(row=0, column=0, sticky="w", padx=(8, 4), pady=(4, 2))
+        self.cb_model = ttk.Combobox(card, textvariable=self.model, state="readonly",
+                                     values=[d for d, _p, _s, _e in self._models])
+        self.cb_model.grid(row=0, column=1, sticky="ew", padx=4, pady=(4, 2))
+        Tip(self.cb_model, "要載入的主模型：自動掃描 LLM-MODELS／LLM-MODELS-EXL3，加上手動添加的（models.json）。\n"
+                           "選了哪顆，所有設定就換成那顆模型存過的設定；沒存過的模型是預設值。")
+        _f = ttk.Frame(card)
+        _f.grid(row=0, column=2, sticky="w", padx=(2, 8), pady=(4, 2))
+        _b = ttk.Button(_f, text="➕ 添加", width=7, command=lambda: self._add_model("main"))
+        _b.pack(side="left", padx=1)
+        Tip(_b, "手動添加任意位置的 .gguf 主模型（記在 models.json）。\n不在本資料夾時會問要不要複製一份進來。")
+        _b = ttk.Button(_f, text="⟳ 重掃", width=7, command=self._rescan_all)
+        _b.pack(side="left", padx=1)
+        Tip(_b, "重新掃描主模型與草稿清單。\n打開下拉選單時也會自動更新：檔案已刪除的項目自動移出清單。")
+        _b = ttk.Button(_f, text="🗑 刪除", width=7, command=self._delete_model)
+        _b.pack(side="left", padx=1)
+        Tip(_b, "刪除目前選的主模型：\n・手動添加、在別的資料夾的：可只移出清單，或連檔案丟進資源回收桶\n"
+                "・在 LLM-MODELS／LLM-MODELS-EXL3 裡的：丟進資源回收桶（分卷模型全部分卷一起）\n"
+                "・檔案已經不在的：直接移出清單\n這顆模型存的設定一併刪除。")
 
-        ttk.Label(advf, text="密集 FFN 放 CPU 層數 (-ncffn)").grid(
-            row=5, column=0, sticky="w", padx=6, pady=4)
-        self.ncffn = ttk.Entry(advf, textvariable=self.adv["ncffn"], width=12)
-        self.ncffn.grid(row=5, column=1, sticky="w")
-        ttk.Label(advf, text="前 N 層的密集 FFN 權重留在 CPU（留空＝不送）\n"
-                             "這是給非 MoE（dense）模型用的；MoE 的專家權重請用上面的 -ncmoe",
-                  foreground="#666", justify="left", wraplength=430).grid(
-            row=5, column=2, sticky="w", padx=6)
-        self._engine_reg("ncffn", self.ncffn, Tip(self.ncffn, "旗標：--n-cpu-ffn N（簡寫 -ncffn）\n"
-                        "把「前 N 層」的密集 FFN 權重留在系統 RAM。\n"
-                        "官方說明：dense 模型用這個；MoE 的專家權重要用 --n-cpu-moe。"))
+        ttk.Label(card, text="草稿 DF").grid(row=1, column=0, sticky="w", padx=(8, 4), pady=2)
+        self.cb_drafter = ttk.Combobox(card, textvariable=self.drafter, state="readonly", values=self._drafters)
+        self.cb_drafter.grid(row=1, column=1, sticky="ew", padx=4, pady=2)
+        Tip(self.cb_drafter, "投機解碼用的草稿模型（DF / DSpark / MTP）。\n"
+                             "「自動」＝依主模型家族配對外掛草稿；配不到而主模型內建 MTP 時改用內建 MTP。\n"
+                             "「不使用外掛 DF」＝直接用主模型內建 MTP。\n"
+                             "只在模式選「投機解碼」時生效；跟著這顆模型的設定一起存。")
+        _df = ttk.Frame(card)
+        _df.grid(row=1, column=2, sticky="w", padx=(2, 8), pady=2)
+        _b = ttk.Button(_df, text="➕ 添加", width=7, command=lambda: self._add_model("drafter"))
+        _b.pack(side="left", padx=1)
+        Tip(_b, "手動添加草稿模型（任何位置的 .gguf），記在 models.json")
+        _b = ttk.Button(_df, text="🗑 刪除", width=7, command=self._delete_drafter)
+        _b.pack(side="left", padx=1)
+        Tip(_b, "刪除目前選的草稿模型（DF）：\n・手動添加、在別的資料夾的：可只移出清單，或連檔案丟進資源回收桶\n"
+                "・在 LLM-MODELS／LLM-MODELS-EXL3 裡的：丟進資源回收桶\n・檔案已經不在的：直接移出清單")
+        self.cb_model.configure(postcommand=self._rescan_quiet)
+        self.cb_drafter.configure(postcommand=self._rescan_quiet)
 
-        opts = ttk.Frame(advf)
-        opts.grid(row=6, column=0, columnspan=3, sticky="w", padx=6, pady=4)
-        self.fa = tk.BooleanVar(value=True)
-        self.nkvo = tk.BooleanVar(value=True)
-        for _i, (_key, _txt, _var, _desc) in enumerate([
-                ("fa", "Flash-Attn（-fa on）", self.fa, "加速注意力計算並省記憶體，建議常開"),
-                ("nkvo", "KV 放系統 RAM（-nkvo）", self.nkvo, "KV 改放主記憶體，可跑大 Context 但生成變慢"),
-                ("jinja", "Jinja 聊天模板（--jinja）", self.jinja,
-                 "用模型內建的 Jinja 聊天模板（Gemma 等新模型需要）。本 build 預設已開；取消勾選＝送 --no-jinja")]):
-            _chk = ttk.Checkbutton(opts, text=_txt, variable=_var)
-            _chk.grid(row=_i, column=0, sticky="w")
-            ttk.Label(opts, text=_desc, foreground="#666").grid(row=_i, column=1, sticky="w", padx=12)
-            self._engine_reg(_key, _chk, Tip(_chk, _desc))
+        ttk.Label(card, text="執行檔").grid(row=2, column=0, sticky="w", padx=(8, 4), pady=2)
+        _rf = ttk.Frame(card)
+        _rf.grid(row=2, column=1, columnspan=2, sticky="ew", padx=4, pady=2)
+        self.cb_runtime = ttk.Combobox(_rf, textvariable=self.runtime, width=38, state="readonly",
+                                       values=[n for n, _d in RUNTIMES])
+        self.cb_runtime.pack(side="left")
+        self._engine_reg("runtime", self.cb_runtime, Tip(self.cb_runtime,
+                         "這顆模型要用哪一套 llama-server（掃描 RUNTIMES/ 底下含 llama-server.exe 的資料夾）。\n"
+                         "不同 build 支援的模型架構不同；跟著這顆模型的設定一起存。"))
+        ttk.Label(_rf, text="模式").pack(side="left", padx=(18, 4))
+        for _val, _lab, _tip in (
+                ("normal", "Normal", "只用主模型解碼，最單純、最省資源"),
+                ("dspark", "投機解碼", "用草稿模型（外掛 DF 或主模型內建 MTP）先猜、主模型驗證，猜中就省時間。\n"
+                                   "兩者都沒有時以純主模型解碼啟動並在日誌提醒")):
+            _rb = ttk.Radiobutton(_rf, text=_lab, value=_val, variable=self.mode)
+            _rb.pack(side="left", padx=3)
+            Tip(_rb, _tip)
 
-        # 視覺塔：關閉／GPU／RAM（EXL3＝--vision；GGUF＝--mmproj＋--no-mmproj-offload）
-        ttk.Label(advf, text="視覺（看圖）").grid(row=7, column=0, sticky="w", padx=6, pady=4)
-        _cb_vis = ttk.Combobox(advf, textvariable=self.adv["vision"], width=10, state="readonly",
-                               values=list(llm_exl3.VISION_MODES))
-        _cb_vis.grid(row=7, column=1, sticky="w")
-        ttk.Label(advf, text="off＝不載入｜gpu＝視覺塔放顯卡（最快）\n"
-                             "ram＝放系統 RAM，看圖時才串流上顯卡（幾乎不佔顯存）",
-                  foreground="#666", justify="left").grid(row=7, column=2, sticky="w", padx=6)
-        self._engine_reg("vision", _cb_vis, Tip(_cb_vis, "EXL3：--vision off|gpu|ram\n"
-                         "GGUF：自動找 LLM-MODELS/ 裡配這顆模型的 mmproj 檔 → --mmproj；ram 再加 --no-mmproj-offload\n"
-                         "（GGUF 的 ram＝視覺塔由 CPU 計算，不佔顯存，看圖慢一些）\n"
-                         "模型有視覺塔才有作用（例：Qwen3.8-27B-exl3）；改了要重新啟動 server。\n"
-                         "gpu：視覺塔常駐顯卡（Qwen3.8 未量化視覺塔約 0.9 GiB）。\n"
-                         "ram：權重留在系統 RAM，每張圖多花約 0.1～0.2 秒串流上顯卡。\n"
-                         "開啟後，llama.cpp 網頁會出現附加圖片的按鈕。"))
-        self.adv["vision"].trace_add("write", lambda *_a: _sync_model())
+        self.lbl_model = ttk.Label(card, text="", foreground="#666", justify="left")
+        self.lbl_model.grid(row=3, column=0, columnspan=3, sticky="ew", padx=8, pady=(2, 2))
+        card.bind("<Configure>", lambda e: self.lbl_model.config(wraplength=max(300, e.width - 24)))
 
-        # EXL3 DRAM／CPU 放置：不常用，預設收合成一行；收合時按鈕上顯示已填的值
-        _exwrap = ttk.Frame(advf)
-        _exwrap.grid(row=8, column=0, columnspan=3, sticky="ew", padx=6, pady=(6, 2))
-        _exwrap.columnconfigure(0, weight=1)
-        self.exdram_open = tk.BooleanVar(value=False)
-        self.btn_exdram = ttk.Button(_exwrap, command=self._toggle_exdram)
-        self.btn_exdram.grid(row=0, column=0, sticky="w")
-        exdram = ttk.LabelFrame(_exwrap, text="EXL3 進階：Runtime／放置／加速／快取（改動後重新啟動 server）")
-        exdram.grid(row=1, column=0, sticky="ew", pady=(4, 0))
-        self.exdram = exdram
+        ttk.Separator(card).grid(row=4, column=0, columnspan=3, sticky="ew", padx=6, pady=2)
+        sv = ttk.Frame(card)
+        sv.grid(row=6, column=0, columnspan=3, sticky="ew", padx=6, pady=(2, 6))
+        self.btn_save = ttk.Button(sv, text="💾 存到此模型", command=self._manual_save)
+        self.btn_save.pack(side="left", padx=(2, 2))
+        Tip(self.btn_save, "把全部設定（執行檔、草稿、模式、常用設定、進階設定）存成這顆模型的設定，連同埠。\n"
+                           "下次選到這顆模型、或下次開 UI，就是這份設定。\n欄位改動不會自動存。")
+        self.btn_revert = ttk.Button(sv, text="↺ 還原", width=7, command=self._revert_profile)
+        self.btn_revert.pack(side="left", padx=2)
+        Tip(self.btn_revert, "放棄還沒儲存的修改，回到這顆模型上次存的設定")
+        self.lbl_dirty = ttk.Label(sv, text="", foreground="#666")
+        self._dirty_views = [(self.lbl_dirty, self.btn_revert)]
 
-        def _qmark(row, text):
-            """每一列右邊的「?」：滑鼠移上去看完整說明。"""
-            q = ttk.Label(exdram, text=" ? ", foreground="#06c", cursor="question_arrow")
-            q.grid(row=row, column=2, sticky="w")
-            Tip(q, text)
+        _tf = ttk.Frame(card)
+        _tf.grid(row=5, column=0, columnspan=3, sticky="ew", padx=6, pady=(2, 2))
+        ttk.Label(_tf, text="參數模板").pack(side="left", padx=(2, 4))
+        self.tpl = tk.StringVar(value="")
+        self.cb_tpl = ttk.Combobox(_tf, textvariable=self.tpl, width=16, state="readonly", values=[])
+        self.cb_tpl.pack(side="left", padx=2)
+        self.cb_tpl.bind("<<ComboboxSelected>>", lambda _e: self._tpl_apply_selected())
+        Tip(self.cb_tpl, "參數模板＝一組只有參數的設定（Context、KV、取樣、投機、MoE、載入模式…），可以套到任何一顆模型，\n"
+                         "同一顆模型也可以在幾個模板之間切換。不含主模型、草稿、執行檔、聊天模板檔、LoRA。\n"
+                         "選了就立刻把模板參數填進來；選「（不使用模板）」參數不動，只是不再對應任何模板。\n"
+                         "按「💾 存到此模型」會連同目前選的模板一起存，下次選到這顆模型就是這份設定。")
+        self.lbl_tpl_state = ttk.Label(_tf, text="", foreground="#666")
+        self.lbl_tpl_state.pack(side="left", padx=(4, 4))
+        self._tpl_tip = Tip(self.lbl_tpl_state, "")
+        self.btn_tpl_save = ttk.Button(_tf, text="💾 存回模板", command=self._tpl_save_back, state="disabled")
+        self.btn_tpl_save.pack(side="left", padx=2)
+        Tip(self.btn_tpl_save, "把目前的參數寫進選的這個模板，模板原本的值改成畫面上的值。\n"
+                               "按下會先列出「模板原本 → 改成」讓你確認。已經存過的各模型設定不會跟著變。")
+        _b = ttk.Button(_tf, text="＋ 另存新模板", command=self._tpl_save_as)
+        _b.pack(side="left", padx=2)
+        Tip(_b, "把目前的參數存成一個新的具名模板")
+        _b = ttk.Button(_tf, text="🗑", width=3, command=self._tpl_delete)
+        _b.pack(side="left", padx=(2, 0))
+        Tip(_b, "刪除選的模板（不影響各模型已存的設定）")
+        self.lbl_dirty.pack(side="left", padx=(8, 4))      # 最後 pack：視窗窄時讓它縮，模板列保持完整
 
-        _row = 0
-        ttk.Label(exdram, text="EXL3 Runtime").grid(row=_row, column=0, sticky="w", padx=5, pady=3)
+    # ---------- 常用設定（主畫面） ----------
+    def _build_common(self, parent):
+        p = ttk.LabelFrame(parent, text="常用設定")
+        p.pack(fill="x", padx=8, pady=(6, 6))
+        p.columnconfigure(2, weight=1)
+        self._wrap_watch(p)
+        _cb = ttk.Combobox(p, textvariable=self.ctx, width=12,
+                           values=["4096", "8192", "16384", "32768", "65536", "98304", "131072"])
+        self._field(p, "Context", _cb, "每一路可用的 token 數", key="ctx",
+                    tip="-c：每一路各自可使用的 token 容量。\n總 KV 容量＝Context × 同時生成數。")
+        self.cb_parallel = ttk.Combobox(p, textvariable=self.adv["parallel"], width=12, state="readonly",
+                                        values=[str(n) for n in range(1, 9)])
+        self._field(p, "同時生成數", self.cb_parallel, "同時處理幾個請求；每一路各有完整 Context",
+                    tip="-np：1～8 路，權重共用。\n例：65536 × 2 路＝總 KV 131072 token。")
+        _cb = ttk.Combobox(p, textvariable=self.ngl, width=12, values=["all", "auto", "999", "64", "48", "32"])
+        self._field(p, "-ngl 主模型層數", _cb, "放 GPU 的層數；all／auto＝交給 llama.cpp", key="ngl",
+                    tip="主模型放 GPU 的層數。\nall／auto＝不指定，由 llama.cpp 依顯存決定；填數字＝強制指定。")
+        _cb = ttk.Combobox(p, textvariable=self.ngld, width=12, values=["all", "auto", "999", "32", "16", "0"])
+        self._field(p, "-ngld 草稿層數", _cb, "草稿模型放 GPU 的層數（投機解碼才用）", key="ngld")
+        _kv = ttk.Frame(p)
+        self._kv_boxes = []
+        for _i, _var in enumerate((self.ctk, self.ctv)):
+            if _i:
+                ttk.Label(_kv, text="/").pack(side="left", padx=4)
+            _c = ttk.Combobox(_kv, textvariable=_var, width=6, state="readonly", values=KV_GGUF)
+            _c.pack(side="left")
+            self._kv_boxes.append(_c)
+        self._field(p, "KV 型別 K / V", _kv, "q4_0 最省、f16 最精確",
+                    tip="KV 快取格式（-ctk／-ctv）：q4_0 最省、q8_0 折衷、f16 最精確。\nEXL3 另有 q3／q2（例：K q4_0＋V q2）。")
+        _of = ttk.Frame(p)
+        for _key, _txt, _var, _tip in (
+                ("fa", "Flash-Attn", self.fa, "-fa on：加速注意力計算並省記憶體，建議常開"),
+                ("nkvo", "KV 放系統 RAM", self.nkvo, "-nkvo：KV 改放主記憶體，可跑大 Context，但生成變慢"),
+                ("jinja", "Jinja 聊天模板", self.jinja,
+                 "--jinja：用模型內建的 Jinja 聊天模板（Gemma 等新模型需要）。\n取消勾選＝送 --no-jinja")):
+            _chk = ttk.Checkbutton(_of, text=_txt, variable=_var)
+            _chk.pack(side="left", padx=(0, 14))
+            self._engine_reg(_key, _chk, Tip(_chk, _tip))
+        self._field(p, "選項", _of)
+        _of.grid_configure(columnspan=2)
+        _cb = ttk.Combobox(p, textvariable=self.think, width=12, state="readonly", values=["auto", "on", "off"])
+        self._field(p, "思考模式", _cb, "auto＝依聊天模板｜on＝先思考｜off＝直接回答",
+                    tip="-rea / --reasoning [on|off|auto]，本 build 預設 auto。")
+        _cb = ttk.Combobox(p, textvariable=self.adv["rea_effort"], width=12,
+                           values=["", "default", "minimal", "low", "medium", "high", "xhigh", "max"])
+        self._field(p, "思考強度", _cb, "空白＝不送；模型的聊天模板要認得才有效",
+                    tip="--reasoning-effort，可自由輸入（少數模型模板有自訂層級）。\n"
+                        "跟「思考預算」不同：這是語意層級，預算是硬性 token 上限。")
+        _cb = ttk.Combobox(p, textvariable=self.rbud, width=12,
+                           values=["-1", "0", "64", "128", "256", "512", "1024", "2048", "4096"])
+        self._field(p, "思考預算", _cb, "-1＝不限｜0＝不思考；越小回覆越快", key="rbud",
+                    tip="--reasoning-budget：思考最多用幾個 token。\n-1＝不限，0＝立即結束思考。")
+        _cb = ttk.Combobox(p, textvariable=self.adv["vision"], width=12, state="readonly",
+                           values=list(llm_exl3.VISION_MODES))
+        self._field(p, "視覺（看圖）", _cb, "off｜gpu＝放顯卡（快）｜ram＝放 RAM（省顯存）", key="vision",
+                    tip="off＝不載入｜gpu＝視覺塔放顯卡（最快）｜ram＝放系統 RAM，看圖時才用（幾乎不佔顯存）\n"
+                        "EXL3：--vision off|gpu|ram\nGGUF：自動找配這顆模型的 mmproj 檔 → --mmproj；ram 再加 --no-mmproj-offload")
+        _e = ttk.Entry(p, textvariable=self.port, width=12)
+        self._field(p, "埠", _e, "網頁／API 用的埠，全部模型共用",
+                    tip="llama-server 監聽的埠：http://127.0.0.1:埠/\n網頁按鈕與用戶端都用這個埠。存檔時一起存，但不屬於個別模型。")
+        r = p.grid_size()[1]
+        ttk.Separator(p).grid(row=r, column=0, columnspan=3, sticky="ew", padx=6, pady=(4, 2))
+        _af = ttk.Frame(p)
+        _af.grid(row=r + 1, column=0, columnspan=3, sticky="ew", padx=6, pady=(2, 6))
+        _b = ttk.Button(_af, text="⚙ 進階設定…", command=self._adv_show)
+        _b.pack(side="left")
+        Tip(_b, "另開視窗：取樣、投機解碼、記憶體與載入、聊天模板／LoRA、穩定性／自訂指令（EXL3 模型另有 EXL3 頁）。\n"
+                "跟常用設定一樣存在這顆模型，按 💾 儲存。")
+        self.lbl_adv_sum = ttk.Label(_af, text="", foreground="#666")
+        self.lbl_adv_sum.pack(side="left", padx=10)
+
+    # ---------- 進階設定視窗 ----------
+    def _build_adv_window(self):
+        w = tk.Toplevel(self.root)
+        w.withdraw()
+        w.title("進階設定")
+        w.transient(self.root)
+        w.protocol("WM_DELETE_WINDOW", self._adv_hide)
+        w.bind("<Escape>", lambda _e: self._adv_hide())
+        self.advwin = w
+        self._adv_placed = False
+        bar = ttk.Frame(w)
+        bar.pack(side="bottom", fill="x", padx=8, pady=(4, 8))
+        _b = ttk.Button(bar, text="💾 存到此模型", command=self._manual_save)
+        _b.pack(side="left")
+        Tip(_b, "跟主視窗的 💾 相同：把全部設定存成目前這顆模型的設定")
+        _rv = ttk.Button(bar, text="↺ 還原", width=7, command=self._revert_profile)
+        _rv.pack(side="left", padx=4)
+        Tip(_rv, "放棄還沒儲存的修改，回到這顆模型上次存的設定")
+        ttk.Button(bar, text="關閉", command=self._adv_hide).pack(side="right")
+        _ld = ttk.Label(bar, text="", foreground="#666")
+        _ld.pack(side="left", padx=8)
+        self._dirty_views.append((_ld, _rv))
+        self.lbl_adv_model = ttk.Label(w, text="", foreground="#06c")
+        self.lbl_adv_model.pack(fill="x", padx=12, pady=(8, 0))
+        nb = ttk.Notebook(w)
+        nb.pack(fill="both", expand=True, padx=8, pady=(4, 2))
+        self.nb = nb
+
+        # 取樣
+        p = self._page(nb, "取樣")
+        self._section(p, "基本取樣（一定會送出；清空＝用 llama.cpp 預設）")
+        self._adv_rows(p, ADV_CORE)
+        self._section(p, "重複懲罰")
+        self._adv_rows(p, [r for r in ADV_OPT if r[1] in ("rpen", "rlastn", "ppen", "fpen")])
+        self._section(p, "DRY（強度和斷句符號都要填才會生效）")
+        self._adv_rows(p, [r for r in ADV_OPT if r[1].startswith("dry")])
+        self._section(p, "其他取樣")
+        self._adv_rows(p, [r for r in ADV_OPT if r[1] in ("xtcp", "xtct", "typ", "dtr", "dte", "mir", "mirlr", "mirent")])
+        r = p.grid_size()[1]
+        _bf = ttk.Frame(p)
+        _bf.grid(row=r, column=0, columnspan=3, sticky="w", padx=6, pady=(8, 6))
+        _b = ttk.Button(_bf, text=f"清空可選 {len(ADV_OPT)} 項", command=self._clear_optional)
+        _b.pack(side="left")
+        Tip(_b, "清掉重複懲罰、DRY、其他取樣；保留基本取樣 4 項")
+
+        # 投機解碼
+        p = self._page(nb, "投機解碼")
+        self._note(p, "只在模式選「投機解碼」時生效；空白＝llama.cpp 預設",
+                   tip="n-max 官方預設 3；顯存小的卡 2～3 常比 4 快，可自己從 1 掃到 6 找最快值。")
+        self._adv_rows(p, ADV_SPEC)
+        self._section(p, "附加 n-gram（從前文抄草稿，可和 MTP／DF 同時用）")
+        _cb = ttk.Combobox(p, textvariable=self.adv["sngram"], values=list(NGRAM_TYPES), state="readonly", width=14)
+        self._field(p, "附加 n-gram", _cb, "空白＝不用；建議 ngram-mod", key="sngram",
+                    tip="--spec-type 併入 ngram-*：輸出和前文重複時（改程式、引用原文）直接抄一段當草稿。")
+        for _r in ADV_NGRAM:
+            self._field(p, _r[2], ttk.Entry(p, textvariable=self.adv[_r[1]], width=14),
+                        _r[3], key=_r[1], tip=f"{_r[0]}\n{_r[3]}\n（附加 n-gram 選 ngram-mod 才送）")
+
+        # 記憶體與載入
+        p = self._page(nb, "記憶體與載入")
+        self._section(p, "MoE 專家放置（只對 MoE 模型有意義）")
+        self.ncmoe = ttk.Entry(p, textvariable=self.adv["ncmoe"], width=14)
+        self._field(p, "MoE 放 CPU 層數", self.ncmoe, "前 N 層專家放 RAM｜all＝全部放 RAM",
+                    key="ncmoe", tip=ADV_MOE[0][3])
+        self.moecache = ttk.Entry(p, textvariable=self.adv["moecache"], width=14)
+        self._field(p, "MoE 顯卡快取 MiB", self.moecache, "常用專家複製到顯卡（搭配 all 最有效）",
+                    key="moecache", tip=ADV_MOE[1][3])
+        self.ubatch = ttk.Entry(p, textvariable=self.adv["ubatch"], width=14)
+        self._field(p, "預填批次 (-ub)", self.ubatch, "專家放 RAM 時越大預填越快（預設 512）",
+                    key="ubatch", tip=ADV_MOE[2][3])
+        self.ncffn = ttk.Entry(p, textvariable=self.adv["ncffn"], width=14)
+        self._field(p, "密集 FFN 放 CPU 層數", self.ncffn, "給 dense 模型用；MoE 請用 -ncmoe",
+                    key="ncffn", tip=ADV_MOE[3][3])
+        self._section(p, "模型載入方式")
+        for (_flag, _key, _lab, _hint), _vals, _short in zip(ADV_LOAD, (
+                ["", "auto", "mmap", "mlock", "mmap+mlock", "dio", "none"], ["", "auto", "on", "off"]),
+                ("mmap＝映射｜mlock＝常駐 RAM｜dio＝DirectIO（預設 auto）",
+                 "on＝大型 tensor 要用才從磁碟讀；需要 mmap（預設 auto）")):
+            self._field(p, _lab, ttk.Combobox(p, textvariable=self.adv[_key], values=_vals, width=12),
+                        _short, key=_key, tip=f"{_flag}\n{_hint}")
+        self._note(p, "-lm mmap 搭配 -lzm on：大型 tensor 不常駐，可明顯降低 RAM 佔用")
+        self._section(p, "前文快取（多輪對話不用重讀前文）")
+        self._adv_rows(p, ADV_CACHE)
+
+        # 聊天模板與 LoRA
+        p = self._page(nb, "聊天模板／LoRA")
+        self._section(p, "聊天模板檔（只屬於這顆模型，不進參數模板）")
+        self._file_field(p, "聊天模板檔", "chattpl", "選擇聊天模板檔",
+                         [("Jinja 模板", "*.jinja"), ("所有檔案", "*.*")],
+                         "空白＝用模型內建模板",
+                         "--chat-template-file；空白＝用模型內建模板。\nGemma4 保留舊輪思考：用 "
+                         "tools\\gemma4_keep_thinking.py <模型.gguf> 產生，放在 LLM-MODELS\\templates",
+                         initialdir=os.path.join(LLM_MODELS, "templates"))
+        self._section(p, "LoRA（只屬於這顆模型，不進參數模板）")
+        self._file_field(p, "LoRA 適配檔", "lora", "選擇 LoRA 適配檔",
+                         [("GGUF 適配檔", "*.gguf"), ("所有檔案", "*.*")],
+                         "基底模型要相符才有效",
+                         "--lora <路徑>；LoRA 綁在特定基底模型上，基底不符會載入報錯或完全無效")
+        _cb = ttk.Combobox(p, textvariable=self.adv["lora_scale"], width=12,
+                           values=["", "0.5", "1.0", "1.5", "2.0", "2.5", "3.0"])
+        self._field(p, "LoRA 強度", _cb, "空白＝1.0；啟動後套用，不用重啟", key="lora_scale",
+                    tip="0＝原始模型、1＝官方建議、2＝連頑固題材也翻、3+＝開始崩壞。\n"
+                        "啟動後用 POST /lora-adapters 套用（--lora-scaled 的 FNAME:SCALE 在 Windows 會和「D:」衝突）。")
+
+        # 穩定性與自訂
+        p = self._page(nb, "穩定性／自訂")
+        self._section(p, "穩定性（只影響 llama-server）")
+        _chk = ttk.Checkbutton(p, text="停用 HIP Graph（防崩潰）", variable=self.adv["hip_nograph"],
+                               onvalue="1", offvalue="")
+        self._check_row(p, _chk, "避開 hipGraphLaunch 偶發崩潰；生成約慢幾 %")
+        self._engine_reg("hip_nograph", _chk, Tip(_chk, "啟動時加環境變數 GGML_CUDA_DISABLE_GRAPHS=1。\n"
+                                                       "避開 Windows／RDNA4 上 hipGraphLaunch 的偶發崩潰"
+                                                       "（0xC0000005，llama.cpp #24961、#21967）。\n"
+                                                       "勾了之後每次啟動都會在日誌寫一行確認；跟著這顆模型的設定一起存。"))
+        _chk = ttk.Checkbutton(p, text="崩潰後自動重啟", variable=self.adv["auto_restart"], onvalue="1", offvalue="")
+        self._check_row(p, _chk, f"5 秒後用同一組設定重啟；{RESTART_LIMIT[1] // 60} 分鐘內最多 {RESTART_LIMIT[0]} 次")
+        Tip(_chk, "server 因 Windows 例外（0xC…）結束時才重啟。\n按「■ 停止」或設定錯誤（exit 1）不會重啟。\n"
+                  "跟著這顆模型的設定一起存。")
+        self._section(p, "自訂指令（附加在啟動指令最後面）")
+        _e = ttk.Entry(p, textvariable=self.adv["extra_args"], width=64)
+        r = p.grid_size()[1]
+        ttk.Label(p, text="自訂參數").grid(row=r, column=0, sticky="w", padx=(8, 6), pady=3)
+        _e.grid(row=r, column=1, columnspan=2, sticky="ew", padx=4, pady=3)
+        self._engine_reg("extra_args", _e, Tip(_e, "原樣接在整條指令最後，用空白拆參數；含空白的路徑用雙引號包住。\n"
+                                                    "打錯的旗標會讓 llama-server 啟動失敗（錯誤會顯示在日誌）。"))
+        self._note(p, "例：--no-mmap。寫了 --spec-type／-md 就以你寫的為準",
+                   tip="例：--no-mmap　或　--lora-scaled \"D:\\my loras\\x.gguf:1.5\"\n"
+                       "投機旗標（--spec-type／-md）寫在這裡＝以你寫的為準。\n"
+                       "主模型沒有內建 MTP 又沒帶 -md 卻寫 --spec-type draft-mtp 的組合一定失敗，啟動前會移除並說明。")
+        self._section(p, "工具")
+        r = p.grid_size()[1]
+        _bf = ttk.Frame(p)
+        _bf.grid(row=r, column=0, columnspan=3, sticky="w", padx=6, pady=(2, 8))
+        _b = ttk.Button(_bf, text="預覽完整指令", command=self._preview_cmd)
+        _b.pack(side="left", padx=(0, 6))
+        Tip(_b, "用目前的設定組出啟動指令（含環境變數），不啟動")
+        _b = ttk.Button(_bf, text="🧹 參數全部清空", command=self._clear_all)
+        _b.pack(side="left")
+        Tip(_b, "取樣、投機、MoE、載入模式、快取、LoRA、聊天模板、自訂指令全部清成空白（用 llama.cpp 內建預設）")
+
+        # EXL3（只在主模型是 EXL3 時顯示）
+        p = self._page(nb, "EXL3")
+        self._exl3_outer = self._last_outer
+        self._build_exl3_page(p)
+
+    def _adv_show(self, tab=None):
+        w = self.advwin
+        if not self._adv_placed:
+            self._adv_placed = True
+            g = self._ui_saved().get("adv_geometry")
+            if not (isinstance(g, str) and self._geometry_ok(g)):
+                f = self._f
+                ww = min(int(800 * f), self.root.winfo_screenwidth() - 40)
+                hh = min(int(620 * f), self.root.winfo_screenheight() - int(80 * f))
+                x = min(self.root.winfo_rootx() + int(80 * f), max(0, self.root.winfo_screenwidth() - ww - 20))
+                y = max(0, min(self.root.winfo_rooty() + int(40 * f), self.root.winfo_screenheight() - hh - 60))
+                g = f"{ww}x{hh}+{x}+{y}"
+            w.geometry(g)
+        self._update_adv_title()
+        if tab is not None:
+            try:
+                self.nb.select(tab)
+            except tk.TclError:
+                pass
+        w.deiconify()
+        w.lift()
+        w.focus_set()
+
+    def _adv_hide(self):
+        Tip.hide_all()
+        self.advwin.withdraw()
+
+    def _update_adv_title(self):
+        lab = getattr(self, "lbl_adv_model", None)
+        if lab is None:
+            return
+        mp = self.model_path()
+        name = os.path.basename(mp.rstrip("\\/")) if mp else "（沒有選模型）"
+        try:
+            lab.config(text=f"套用在：{name}（跟常用設定一樣存在這顆模型）")
+            self.advwin.title(f"進階設定 — {name}")
+        except tk.TclError:
+            pass
+
+    # 進階設定摘要（主畫面「⚙ 進階設定…」旁邊）
+    _ADV_GROUPS = (
+        ("投機解碼", [r[1] for r in ADV_SPEC + ADV_NGRAM] + ["sngram"]),
+        ("記憶體與載入", [r[1] for r in ADV_MOE + ADV_LOAD + ADV_CACHE]),
+        ("聊天模板／LoRA", ["chattpl", "lora", "lora_scale"]),
+        ("自訂指令", ["extra_args"]),
+    )
+
+    def _adv_summary(self):
+        a = self.adv
+        parts = []
+        core = "、".join(f"{_f.lstrip('-')} {a[k].get().strip()}"
+                        for _f, k, *_r in ADV_CORE if a[k].get().strip())
+        opt = sum(1 for r in ADV_OPT if a[r[1]].get().strip())
+        if core or opt:
+            parts.append("取樣：" + (core or "全用預設") + (f"＋{opt} 項" if opt else ""))
+        for name, keys in self._ADV_GROUPS:
+            n = sum(1 for k in keys if k in a and a[k].get().strip())
+            if n:
+                parts.append(f"{name} {n} 項")
+        flags = [t for k, t in (("hip_nograph", "停用 HIP Graph"), ("auto_restart", "崩潰自動重啟"))
+                 if a[k].get().strip()]
+        if flags:
+            parts.append("、".join(flags))
+        if self.is_exl3():
+            n = sum(1 for k in [x[0] for x in llm_exl3.PLACEMENT_FIELDS] + list(llm_exl3.ACCEL_KEYS)
+                    + ["exl3_embd", "exl3_runtime"] if k in a and a[k].get().strip())
+            if n:
+                parts.append(f"EXL3 {n} 項")
+        return "｜".join(parts) if parts else "全部用 llama.cpp 預設"
+
+    def _refresh_adv_summary(self, *_a):
+        if getattr(self, "_sum_job", None):
+            return
+
+        def _do():
+            self._sum_job = None
+            try:
+                self.lbl_adv_sum.config(text=self._adv_summary())
+            except (tk.TclError, AttributeError):
+                pass
+        self._sum_job = self.root.after_idle(_do)
+
+    # ---------- 版面元件 ----------
+    def _scroll_area(self, parent, padding=0):
+        """可上下捲動的區域（Canvas＋捲軸）；回傳 (canvas, 內層 Frame)。內容比可視高度短時不捲。"""
+        cv = tk.Canvas(parent, highlightthickness=0, borderwidth=0, yscrollincrement=1)
+        if self._bg:
+            cv.configure(background=self._bg)
+        sb = ttk.Scrollbar(parent, orient="vertical", command=cv.yview)
+        cv.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        cv.pack(side="left", fill="both", expand=True)
+        inner = ttk.Frame(cv, padding=padding)
+        win = cv.create_window((0, 0), window=inner, anchor="nw")
+
+        def _region(_e=None):
+            try:
+                h = max(inner.winfo_reqheight(), cv.winfo_height())
+                cv.configure(scrollregion=(0, 0, cv.winfo_width(), h))
+            except tk.TclError:
+                pass
+
+        def _cv_cfg(e):
+            cv.itemconfigure(win, width=e.width)
+            _region()
+        inner.bind("<Configure>", _region, add="+")
+        cv.bind("<Configure>", _cv_cfg)
+        cv._target = None
+        cv._anim = None
+        self._scroll_canvases.append((cv, inner, sb))
+        return cv, inner
+
+    def _page(self, nb, title):
+        """進階設定視窗的一頁；回傳內層 Frame（欄位用 grid：0 標籤、1 輸入、2 說明）。"""
+        outer = ttk.Frame(nb)
+        nb.add(outer, text=title)
+        _cv, inner = self._scroll_area(outer, padding=(2, 4, 2, 4))
+        inner.columnconfigure(2, weight=1)
+        self._wrap_watch(inner)
+        self._last_outer = outer
+        return inner
+
+    def _wrap_watch(self, page):
+        def _cfg(e, page=page):
+            if getattr(page, "_wrap_w", None) != e.width:
+                page._wrap_w = e.width
+                self.root.after_idle(self._rewrap, page)
+        page.bind("<Configure>", _cfg, add="+")
+
+    def _desc(self, page, text, row, col=2, span=1, tip=None):
+        lab = ttk.Label(page, text=text, foreground="#666", justify="left", wraplength=int(560 * self._f))
+        lab.grid(row=row, column=col, columnspan=span, sticky="w", padx=6, pady=2)
+        self._desc_labels.append((lab, col))
+        if tip:
+            Tip(lab, tip)
+        return lab
+
+    def _section(self, page, text):
+        r = page.grid_size()[1]
+        ttk.Label(page, text=text, font=self._bold).grid(
+            row=r, column=0, columnspan=3, sticky="w", padx=6, pady=(10 if r else 4, 2))
+
+    def _note(self, page, text, tip=None):
+        r = page.grid_size()[1]
+        self._desc(page, text, r, col=0, span=3, tip=tip).grid_configure(padx=8)
+
+    def _field(self, page, label, widget, desc="", key=None, tip=None):
+        """一列：標籤＋輸入元件＋一行短說明；完整說明在提示框（滑鼠停 0.5 秒）。
+        key 有給就登記到引擎切換（EXL3 不適用時變灰）。"""
+        r = page.grid_size()[1]
+        short = short_desc(desc) if desc else ""
+        full = tip or (desc if desc and desc != short else None)
+        ttk.Label(page, text=label).grid(row=r, column=0, sticky="w", padx=(8, 6), pady=3)
+        widget.grid(row=r, column=1, sticky="w", padx=4, pady=3)
+        if short:
+            self._desc(page, short, r, tip=full)
+        if key:
+            self._key_labels.setdefault(key, label)
+            return self._engine_reg(key, widget, Tip(widget, full) if full else None)
+        if full:
+            return Tip(widget, full)
+        return None
+
+    def _adv_rows(self, page, rows):
+        for r in rows:
+            _flag, _key, _lab, _hint = r[0], r[1], r[2], r[3]
+            self._field(page, _lab, ttk.Entry(page, textvariable=self.adv[_key], width=14),
+                        _hint, key=_key, tip=f"{_flag}\n{_hint}" if _flag else _hint)
+
+    def _file_field(self, page, label, key, title, types, short, full, initialdir=None):
+        r = page.grid_size()[1]
+        ttk.Label(page, text=label).grid(row=r, column=0, sticky="w", padx=(8, 6), pady=3)
+        f = ttk.Frame(page)
+        f.grid(row=r, column=1, columnspan=2, sticky="ew", padx=4, pady=3)
+        e = ttk.Entry(f, textvariable=self.adv[key], width=58)
+        e.pack(side="left", fill="x", expand=True)
+
+        def _pick():
+            d0 = initialdir() if callable(initialdir) else initialdir
+            p = filedialog.askopenfilename(title=title, filetypes=types,
+                                           initialdir=d0 if d0 and os.path.isdir(d0) else None)
+            if p:
+                self.adv[key].set(os.path.normpath(p))
+        b1 = ttk.Button(f, text="📂", width=3, command=_pick)
+        b1.pack(side="left", padx=(4, 0))
+        b2 = ttk.Button(f, text="✕", width=3, command=lambda: self.adv[key].set(""))
+        b2.pack(side="left", padx=(2, 0))
+        self._engine_reg(key, e, Tip(e, full))
+        self._engine_reg(key, b1)
+        self._engine_reg(key, b2)
+        self._note(page, short, tip=full)
+
+    def _build_exl3_page(self, p):
+        self._note(p, "只在主模型是 EXL3 資料夾時使用；改動後重新啟動 server")
         _rt_names = ["自動（新版優先）"] + [n for n, _p in llm_exl3.list_runtimes(BASE)]
         self._rt_display = tk.StringVar()
-        _rt = ttk.Combobox(exdram, textvariable=self._rt_display, values=_rt_names, width=16, state="readonly")
-        _rt.grid(row=_row, column=1, sticky="w", padx=5)
+        _rtf = ttk.Frame(p)
+        _rt = ttk.Combobox(_rtf, textvariable=self._rt_display, values=_rt_names, width=26, state="readonly")
+        _rt.pack(side="left")
 
         def _rt_from_var(*_a):
             v = self.adv["exl3_runtime"].get()
@@ -1471,395 +2064,321 @@ class App:
         _rt.bind("<<ComboboxSelected>>", _rt_to_var)
         self.adv["exl3_runtime"].trace_add("write", _rt_from_var)
         _rt_from_var()
-        _qmark(_row, llm_exl3.RUNTIME_HELP)
-        self._rt_now = ttk.Label(exdram, foreground="#666")
-        self._rt_now.grid(row=_row, column=3, sticky="w", padx=5)
+        self._field(p, "EXL3 Runtime", _rtf)
+        _rtf.grid_configure(columnspan=2)
         self._engine_reg("exl3_runtime", _rt, Tip(_rt, llm_exl3.RUNTIME_HELP))
-        _row += 1
+        self._rt_now = ttk.Label(_rtf, foreground="#666")
+        self._rt_now.pack(side="left", padx=10)
+        self._section(p, "放置（DRAM／CPU）")
         for _key, _label, _help in llm_exl3.PLACEMENT_FIELDS:
-            ttk.Label(exdram, text=_label).grid(row=_row, column=0, sticky="w", padx=5, pady=3)
-            _entry = ttk.Entry(exdram, textvariable=self.adv[_key], width=10)
-            _entry.grid(row=_row, column=1, sticky="w", padx=5)
-            _qmark(_row, _help)
-            ttk.Label(exdram, text=_help, foreground="#666", wraplength=270, justify="left").grid(
-                row=_row, column=3, sticky="w", padx=5, pady=3)
-            self._engine_reg(_key, _entry, Tip(_entry, _help))
-            _row += 1
+            self._field(p, _label, ttk.Entry(p, textvariable=self.adv[_key], width=12),
+                        _help.split("\n")[0], key=_key, tip=_help)
         _embd_help = "不把完整 token embedding 表常駐系統 RAM；每次 forward 從檔案映射讀所需列。未勾選＝runtime 預設。"
-        _embd = ttk.Checkbutton(exdram, text="Embedding 逐次讀取 (-embd)",
-                               variable=self.adv["exl3_embd"], onvalue="1", offvalue="")
-        _embd.grid(row=_row, column=0, columnspan=2, sticky="w", padx=5, pady=3)
-        _qmark(_row, _embd_help)
+        _embd = ttk.Checkbutton(p, text="Embedding 逐次讀取 (-embd)", variable=self.adv["exl3_embd"], onvalue="1", offvalue="")
+        self._check_row(p, _embd, short_desc(_embd_help))
         self._engine_reg("exl3_embd", _embd, Tip(_embd, _embd_help))
-        _row += 1
-        ttk.Separator(exdram).grid(row=_row, column=0, columnspan=4, sticky="ew", padx=5, pady=4)
-        _row += 1
+        self._section(p, "加速／快取／草稿")
         for _key, _label, _kind, _help in llm_exl3.ACCEL_FIELDS:
             _short = getattr(llm_exl3, "ACCEL_SHORT", {}).get(_key) or _help.split("\n")[0]
             if _kind == "check":
-                _w = ttk.Checkbutton(exdram, text=_label, variable=self.adv[_key], onvalue="1", offvalue="")
-                _w.grid(row=_row, column=0, columnspan=2, sticky="w", padx=5, pady=3)
+                _w = ttk.Checkbutton(p, text=_label, variable=self.adv[_key], onvalue="1", offvalue="")
+                self._check_row(p, _w, short_desc(_short))
+                self._engine_reg(_key, _w, Tip(_w, _help))
+            elif _key == "exl3_dcd":
+                _e = ttk.Entry(p, textvariable=self.adv[_key], width=48)
+                self._field(p, _label, _e, key=_key, tip=_help)
+                _e.grid_configure(columnspan=2)
+                self._desc(p, short_desc(_short), p.grid_size()[1], col=0, span=3,
+                           tip=_help).grid_configure(padx=(30, 6), pady=(0, 4))
             else:
-                ttk.Label(exdram, text=_label).grid(row=_row, column=0, sticky="w", padx=5, pady=3)
-                _w = ttk.Entry(exdram, textvariable=self.adv[_key], width=16 if _key == "exl3_dcd" else 10)
-                _w.grid(row=_row, column=1, sticky="w", padx=5)
-            _qmark(_row, _help)
-            ttk.Label(exdram, text=_short, foreground="#666", wraplength=270, justify="left").grid(
-                row=_row, column=3, sticky="w", padx=5, pady=3)
-            self._engine_reg(_key, _w, Tip(_w, _help))
-            _row += 1
-        for _key in [x[0] for x in llm_exl3.PLACEMENT_FIELDS] + ["exl3_embd"] + list(llm_exl3.ACCEL_KEYS):
-            self.adv[_key].trace_add("write", lambda *_a: self._apply_exdram())
-        self._apply_exdram()
+                self._field(p, _label, ttk.Entry(p, textvariable=self.adv[_key], width=12),
+                            _short, key=_key, tip=_help)
 
-        # 模型載入模式（-lm / -lzm）只在「進階取樣設定」視窗的「載入模式」分頁，
-        # 不在此處重複（避免同一組參數兩處輸入）。
-
-        # Jinja 開關變動時，同步更新模型狀態列的提醒
-        self.jinja.trace_add("write", lambda *_a: _sync_model())
-
-        ttk.Label(cfg, text="埠").grid(row=7, column=0, sticky="w", padx=6, pady=4)
-        self.port = tk.StringVar(value=str(PORT))
-        e_port = ttk.Entry(cfg, textvariable=self.port, width=10)
-        e_port.grid(row=7, column=1, sticky="w")
-        ttk.Label(cfg, text="本地服務埠（網頁／API：http://127.0.0.1:埠/）",
-                  foreground="#666").grid(row=7, column=2, sticky="w", padx=6)
-        Tip(e_port, "llama-server 監聽的埠。\n網頁按鈕與 Hermes 端 custom provider 都用這個埠。\n"
-                    "伺服器回報的模型名（--alias）會自動跟著主模型變；\n"
-                    "用戶端就算填別的名字也能連（實測 model 欄位不影響）。")
-
-        ttk.Label(cfg, text="執行檔").grid(row=8, column=0, sticky="w", padx=6, pady=4)
-        self.runtime = tk.StringVar(value=RUNTIMES[0][0] if RUNTIMES else "")
-        self.cb_runtime = ttk.Combobox(cfg, textvariable=self.runtime, width=24, state="readonly",
-                                       values=[n for n, _d in RUNTIMES])
-        self.cb_runtime.grid(row=8, column=1, sticky="w")
-        # 換執行檔也要重算狀態列（架構支援度會跟著變）
-        self.runtime.trace_add("write", lambda *_a: _sync_model())
-        # 手動換執行檔 → 記住「這顆模型用這套」（下次選到它自動還原）
-        self.runtime.trace_add("write", self._rt_remember)
-        ttk.Label(cfg, text=(f"偵測到 {len(RUNTIMES)} 套 llama-server，切換後按「▶ 啟動」生效"
-                             if len(RUNTIMES) > 1 else
-                             "本資料夾的 llama-server（丟新的一份到子資料夾會自動列出）"),
-                  foreground="#666").grid(row=8, column=2, sticky="w", padx=6)
-        self._engine_reg("runtime", self.cb_runtime, Tip(self.cb_runtime, "要用哪一套 llama-server 執行檔。\n"
-                             "自動掃描本資料夾下所有含 llama-server.exe 的子資料夾。\n"
-                             "不同 build 支援的模型架構不同（例：spark2_5 只有官方 runtime 能載）。"))
-
-        # 「更多設定」開關已移到整區最上方（見上方 _bar）
-        self._apply_more()
-        self._apply_engine_ui()
-
-        # 所有數值欄位都吃全形輸入（中文 IME 打 "." 會送成 "。"）
-        for _v in (self.ctx, self.ngl, self.ngld, self.rbud, self.port, *self.adv.values()):
-            attach_numeric(_v)
-
-        # --- 記憶上次設定：載入後只在按「💾 儲存參數」時才寫檔 ---
-        # 欄位異動只標記「有未儲存的變更」，不自動寫 ui-settings.json。
-        # 沒按儲存就離開，下次開啟仍載入上次存的內容（沒存過＝預設）。
-        self._loading = True
-        self._dirty = False
-        self._apply_settings(load_settings())
-        self._loading = False
-        for _v in self._persist_vars():
-            _v.trace_add("write", self._mark_dirty)
-
-        # 模板（presets.json）：載入既有模板與模型綁定
-        self._presets = load_presets()
-        self._tpl_busy = False
-        self._tpl_note = ""
-        self._rt_busy = False
-        # 記住「已解析模板狀態」的實際模型路徑。開機先留空，讓 force=True
-        # 也走一次完整模型切換流程，清掉 ui-settings.json 可能殘留的舊模型 LoRA。
-        self._tpl_model_key = ""
-        # 開機主模型：有設「預設模型」且在清單裡就用它，否則沿用上次儲存的模型
-        _dm = self._presets.get("default_model", "")
-        if isinstance(_dm, str) and _dm:
-            _hit = next((lab for lab, p in self._model_map.items()
-                         if os.path.normcase(p) == os.path.normcase(fix_path(_dm))), "")
-            if _hit and _hit != self.model.get():
-                self.model.set(_hit)
-        # 切換主模型 → 自動套用綁定模板
-        self.model.trace_add("write", self._tpl_on_model_change)
-        # 手動選／清聊天模板檔 → 記到目前主模型名下
-        self.adv["chattpl"].trace_add("write", self._ct_remember)
-
-        # --- 控制區 ---
-        ctl = ttk.Frame(inner)
-        ctl.pack(fill="x", padx=10)
-        self.btn_start = ttk.Button(ctl, text="▶ 啟動", command=self.start)
-        self.btn_start.pack(side="left", padx=4)
-        self.btn_stop = ttk.Button(ctl, text="■ 停止", command=self.stop, state="disabled")
-        self.btn_stop.pack(side="left", padx=4)
-        self.btn_adv = ttk.Button(ctl, text="⚙ 進階取樣設定", command=self.open_advanced)
-        self.btn_adv.pack(side="left", padx=4)
-        self.btn_web = ttk.Button(ctl, text="🌐 開網頁（輕量）", command=self.open_web)
-        self.btn_web.pack(side="left", padx=4)
-        Tip(self.btn_web, "用「獨立小視窗」開啟 llama-server 內建的網頁介面。\n"
-                          "做法＝Chromium 的 --app 模式＋獨立 profile＋關擴充功能，\n"
-                          "不帶分頁、網址列、擴充功能（實測比日常 Chrome 省約 2 GB）。\n"
-                          "用完直接把那個視窗關掉就結束，不會留在背景。\n"
-                          "找不到 Chrome/Edge 時自動退回系統預設瀏覽器。")
-        Tip(self.btn_start, "啟動 llama-server（會先自動檢查埠與殘留程序）")
-        Tip(self.btn_stop, "終止本 UI 啟動的 server 並釋放埠")
-        Tip(self.btn_adv, "開啟參數視窗（temp / top-p / DRY / XTC…與投機解碼共 25 項）。\n"
-                          "MoE 的 -ncmoe / -ncffn 不在這個視窗，放在上方「更多設定」裡。")
-        self.btn_save = ttk.Button(ctl, text="💾 儲存參數", command=self._manual_save)
-        self.btn_save.pack(side="left", padx=4)
-        Tip(self.btn_save, "把目前畫面上的參數寫進 ui-settings.json（下次開啟自動還原）。\n"
-                           "欄位改動不會自動存檔；沒按這顆就離開，下次仍載入上次存過的內容。\n"
-                           "目前有選模板時，會一併把參數存回該模板。")
-        self.lbl_dirty = ttk.Label(ctl, text="", foreground="#666")
-        self.lbl_dirty.pack(side="left", padx=6)
-        self.lbl = ttk.Label(ctl, text="狀態：未執行", foreground="#b00")
-        self.lbl.pack(side="left", padx=16)
-
-        # --- 模板列（參數組合＋模型自動綁定）---
-        tplf = ttk.LabelFrame(inner, text="模板（主模型＋草稿＋參數整組切換；選到已綁定的模型自動套用）")
-        tplf.pack(fill="x", padx=10, pady=(6, 0))
-        _tr = ttk.Frame(tplf)
-        _tr.pack(fill="x", padx=6, pady=4)
-        ttk.Label(_tr, text="模板").pack(side="left", padx=(2, 4))
-        self.tpl = tk.StringVar(value="（不使用模板）")
-        self.cb_tpl = ttk.Combobox(_tr, textvariable=self.tpl, width=26, state="readonly",
-                                   values=["（不使用模板）"])
-        self.cb_tpl.pack(side="left", padx=4)
-        self.cb_tpl.bind("<<ComboboxSelected>>", self._tpl_on_pick)
-        Tip(self.cb_tpl, "選一個模板 → 主模型、草稿模型（DF）、啟動設定與進階取樣設定整組換成模板內容。\n"
-                         "模板存的是完整組合（主模型 / 草稿 / ctx / ngl / KV 型別 / 取樣 / 投機 / 載入模式…），不含埠。\n"
-                         "反過來選主模型時，會自動套該模型綁定的模板：參數與草稿跟著換，主模型維持你選的。")
-        _b = ttk.Button(_tr, text="💾 另存模板", command=self._tpl_save_as)
-        _b.pack(side="left", padx=3)
-        Tip(_b, "把「目前的主模型、草稿模型與畫面上的所有參數」存成一個新的具名模板。")
-        _b2 = ttk.Button(_tr, text="🔗 綁定此模型", command=self._tpl_bind)
-        _b2.pack(side="left", padx=3)
-        Tip(_b2, "把「目前選的主模型」綁到「目前選的模板」。\n"
-                 "以後只要選到這個模型，就會自動套用該模板（仍可手動換別的）。")
-        _b3 = ttk.Button(_tr, text="✂ 解除綁定", command=self._tpl_unbind)
-        _b3.pack(side="left", padx=3)
-        Tip(_b3, "解除目前主模型的模板綁定（之後選到它不會再自動套用）。")
-        _b4 = ttk.Button(_tr, text="🗑 刪除模板", command=self._tpl_delete)
-        _b4.pack(side="left", padx=3)
-        Tip(_b4, "刪除目前選的模板（有綁定它的模型會一併解除）。")
-        _b5 = ttk.Button(_tr, text="⭐ 設為預設模型", command=self._model_set_default)
-        _b5.pack(side="left", padx=3)
-        Tip(_b5, "把目前選的主模型設為「預設模型」：每次開啟 UI 先選它。\n"
-                 "它有綁定模板就一併套用；沒綁定就用空白設定。\n"
-                 "再按一次（同一顆）＝取消預設模型。")
-        self.lbl_tpl = ttk.Label(_tr, text="", foreground="#666")
-        self.lbl_tpl.pack(side="left", padx=10)
-        self._tpl_refresh_ui()
-
-        # 「每次開都走這模板」：開機載入的模型也要套用。
-        # （trace 是在 _apply_settings 之後才註冊，所以開機不會自動觸發 → 這裡主動跑一次）
-        # 用 _loading 保護，避免套用過程被誤標記成「有未儲存的變更」。
-        _was_loading = self._loading
-        self._loading = True
-        try:
-            self._tpl_on_model_change(force=True)
-        finally:
-            self._loading = _was_loading
-        self._tpl_refresh_ui()
-
-        # --- 日誌（固定在下半部；拉中間分隔線可調大小，不會被上面的設定擠掉）---
-        _bot = ttk.Frame(pane)
-        pane.add(_bot, weight=1)
-        logf = ttk.LabelFrame(_bot, text="日誌")
-        logf.pack(fill="both", expand=True, padx=10, pady=(4, 8))
-        _lbar = ttk.Frame(logf)
-        _lbar.pack(fill="x")
-        self.raw_view = tk.BooleanVar(value=False)
-        self._raw_view = False
-        self.raw_view.trace_add("write", lambda *_a: setattr(self, "_raw_view", bool(self.raw_view.get())))
-        _chk_raw = ttk.Checkbutton(_lbar, text="顯示原始輸出", variable=self.raw_view)
-        _chk_raw.pack(side="left", padx=4)
-        Tip(_chk_raw, "不勾（預設）：只顯示整理過的重點——載入摘要（層數、權重／KV／MoE 快取放哪裡、顯存剩多少）、\n"
-                      "預填進度、生成速度、草稿接受率、錯誤。\n勾選：照 server 原樣顯示每一行（除錯用）。\n"
-                      "不論勾不勾，完整原始輸出都會存到 logs/ 資料夾（保留最新 30 份）。")
-        _b_raw = ttk.Button(_lbar, text="📂 完整 log", command=self._open_raw_log)
-        _b_raw.pack(side="left", padx=4)
-        Tip(_b_raw, "用記事本開啟這次 server 的完整原始輸出（logs/ 資料夾）。")
-        self.lbl_speed = ttk.Label(_lbar, text="", foreground="#06c")
-        self.lbl_speed.pack(side="left", padx=10)
-        self.log = scrolledtext.ScrolledText(logf, height=10, wrap="word")
-        self.log.pack(fill="both", expand=True)
-        # 設定區滾輪：綁到設定區每個子控件（Tk 滾輪事件不會冒泡到 Canvas）
-        self._bind_wheel(inner)
-        # A：某些位置（子控件縫隙／Canvas 空白／捲軸）根本收不到事件 → 使用者會覺得
-        # 「怎麼滾都沒反應」。這裡在視窗層級統一攔截，指標在日誌或別的子視窗時才放行。
-        self._canvas.bind("<MouseWheel>", self._on_wheel)
-        self.root.bind_all("<MouseWheel>", self._on_wheel_any, add="+")
-        self._sync_scroll()
-
-        self.external_pid = None  # 非本 UI 啟動、但被接管的 server PID
-        self._external_kill_allowed = False
-        # 基準值＝「目前存檔／剛載入」的參數；只有跟它不同才算「有未儲存的變更」，
-        # 避免程式自己還原 runtime、切換折疊區就被當成使用者改過。
-        self._auto = False
-        self._baseline = self._dirty_state()
-        self._dirty = False
-        self._set_dirty_label(False)
-        # 所有輸入框都接上「IME 吞按鍵」的補救（char 為空時依 keysym 補回小數點等）
-        bind_numeric_tree(root)
-        self.refresh_status()
-        self.root.after(100, self._drain_ui_events)
-        self.root.after(1500, self._poll)
-        self.root.after(300, self._startup_scan)
-        # 關閉視窗時自動收掉自己啟動的 server，避免留下孤兒
-        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
-
-    # ---------- 版面（設定區滾動／折疊／日誌高度） ----------
-    def _on_canvas_resize(self, e):
-        """Canvas 變寬時同步內層寬度；模型狀態列改吃 wraplength 換行（不裁切）。"""
-        try:
-            self._canvas.itemconfigure(self._win, width=e.width)
-            _lbl = getattr(self, "lbl_model", None)
-            if _lbl is not None:
-                _lbl.config(wraplength=max(240, e.width - 40))
-        except Exception:
-            pass
-        self._sync_scroll()
-
-    def _sync_scroll(self):
-        """重算設定區可滾範圍（折疊或內容變動後呼叫）。"""
-        _c = getattr(self, "_canvas", None)
-        if _c is None:
-            return
-        try:
-            _c.configure(scrollregion=_c.bbox("all"))
-        except Exception:
-            pass
-
-    def _toggle_exdram(self):
-        self.exdram_open.set(not self.exdram_open.get())
-        self._apply_exdram()
+    def _check_row(self, p, w, desc):
+        """勾選框占整列、說明縮排放下一行（勾選文字長時不會把說明欄擠到右邊）。"""
+        r = p.grid_size()[1]
+        w.grid(row=r, column=0, columnspan=3, sticky="w", padx=(8, 6), pady=(4, 0))
+        self._desc(p, desc, r + 1, col=0, span=3).grid_configure(padx=(30, 6), pady=(0, 4))
 
     def _apply_exdram(self):
-        """依 self.exdram_open 展開／收起「EXL3 進階」；收合時把已填的值列在按鈕上。"""
-        btn = getattr(self, "btn_exdram", None)
-        if btn is None:
+        """EXL3 頁頂端顯示實際會用的 runtime。"""
+        lab = getattr(self, "_rt_now", None)
+        if lab is None:
             return
-        flags = {"exl3_mcl": "-mcl", "exl3_mcs": "-mcs", "exl3_mct": "-mct",
-                 "exl3_chunk": "-chunk_size", "exl3_rcs": "-rcs"}
-        parts = []
-        for key, flag in flags.items():
-            var = self.adv.get(key)
-            val = var.get().strip() if var is not None else ""
-            if val:
-                parts.append(f"{flag} {val}")
-        if self.adv.get("exl3_embd") is not None and self.adv["exl3_embd"].get():
-            parts.append("-embd")
-        _labels = {"exl3_no_wmma": "關快路徑", "exl3_m32": "32列", "exl3_tn": "TN", "exl3_autodraft": "自動草稿", "exl3_autodraft_acc": "猜中率草稿",
-                   "exl3_hdt": "-hdt", "exl3_ngram": "-ngram", "exl3_ccs": "-ccs", "exl3_dcd": "SSD快取",
-                   "exl3_dcs": "-dcs", "exl3_hostcb": "#490", "exl3_qcslice": "#517"}
-        for key, tag in _labels.items():
-            var = self.adv.get(key)
-            val = var.get().strip() if var is not None else ""
-            if val:
-                parts.append(tag if val == "1" or key == "exl3_dcd" else f"{tag} {val}")
         rt = self._exl3_rt() if hasattr(self, "adv") else EXL3_RUNTIME
-        rt_name = os.path.basename(rt) if rt else "（沒有 EXL3 runtime）"
-        if getattr(self, "_rt_now", None) is not None:
-            self._rt_now.config(text="目前使用：" + rt_name)
-        summary = "｜" + rt_name + ("｜" + " ".join(parts) if parts else "")
-        _open = bool(self.exdram_open.get())
-        btn.config(text=("▾ " if _open else "▸ ") + "EXL3 進階" + (" " if _open else summary))
         try:
-            if _open:
-                self.exdram.grid()
+            lab.config(text="目前使用：" + (os.path.basename(rt) if rt else "（沒有 EXL3 runtime）"))
+        except tk.TclError:
+            pass
+
+    def _sync_exl3_tab(self, exl3):
+        """EXL3 頁只在主模型是 EXL3 時出現。"""
+        nb, o = getattr(self, "nb", None), getattr(self, "_exl3_outer", None)
+        if nb is None or o is None:
+            return
+        try:
+            if exl3:
+                nb.add(o)
             else:
-                self.exdram.grid_remove()
-        except Exception:
+                nb.hide(o)
+        except tk.TclError:
             pass
-        self._sync_scroll()
 
-    def _toggle_more(self):
-        # 只有「使用者按下按鈕」才把該區捲進畫面；載入設定／程式化還原時不要捲，
-        # 否則一開 UI 就被推下去，看不到最上面的「主模型」（實測 yview 會變 0.09）。
-        self.more.set(not self.more.get())
-        self._apply_more(scroll_to=True)
-
-    def _apply_more(self, scroll_to=False):
-        """依 self.more 展開／收起「更多設定」。scroll_to=True 才把該區捲進畫面。"""
-        _open = bool(self.more.get())
-        self.btn_more.config(text="▾ 更多設定（KV 型別／思考模式／思考預算／MoE 放 CPU 層數／視覺）" if _open
-                             else "▸ 更多設定（KV 型別／思考預算／MoE 放 CPU 層數／視覺）")
+    def _rewrap(self, page):
+        """說明文字依這一頁說明欄實際的起點和寬度換行，不被右邊裁掉。"""
         try:
-            if _open:
-                self.advf.grid()
-            else:
-                self.advf.grid_remove()
-        except Exception:
-            pass
-        # C：使用者展開時把「更多設定」整區捲進畫面（視窗很矮時，這區原本會落在折線下）
-        if _open and scroll_to:
-            self.root.update_idletasks()
-            self._scroll_to_advf()
-        self._sync_scroll()
-
-    def _scroll_to_advf(self):
-        """把「更多設定」區塊頂端捲到設定區可視範圍內（置於最上方）。"""
-        try:
-            _f = getattr(self, "advf", None)
-            if _f is None or not _f.winfo_ismapped():
+            w = page.winfo_width()
+            if w < 100:
                 return
-            _c = self._canvas
-            _bbox = _c.bbox("all")
-            if not _bbox or _bbox[3] <= 0:
-                return
-            _tot = float(_bbox[3])
-            if _tot <= 0:
-                return
-            # advf 是 cfg 的子控件，winfo_y() 只給相對父層的座標；
-            # 用 root 座標相減換算成「相對 inner frame」才對。
-            _top = _f.winfo_rooty() - self._inner.winfo_rooty()
-            _c.yview_moveto(max(0.0, min(1.0, (_top - 4) / _tot)))
-        except Exception:
+            for lab, col in self._desc_labels:
+                if lab.master is page:
+                    x = page.grid_bbox(col, 0)[0] if col else 0
+                    pad = lab.grid_info().get("padx", 0)
+                    if isinstance(pad, str):
+                        pad = self.root.tk.splitlist(pad)
+                    if isinstance(pad, (tuple, list)):
+                        pad = pad[0] if pad else 0
+                    x += int(float(str(pad)))
+                    lab.config(wraplength=max(200, w - x - 16))
+        except tk.TclError:
             pass
 
-    def _bind_wheel(self, w):
-        """把滾輪綁到設定區所有子控件（Tk 的滾輪不會冒泡，不綁就滾不動）。"""
+    # ---------- 日誌 ----------
+    def _build_log(self, parent):
+        logf = ttk.LabelFrame(parent, text="日誌")
+        logf.pack(fill="both", expand=True, padx=8, pady=(2, 6))
+        _bar = ttk.Frame(logf)
+        _bar.pack(fill="x")
+        _chk = ttk.Checkbutton(_bar, text="顯示原始輸出", variable=self.raw_view)
+        _chk.pack(side="left", padx=4)
+        Tip(_chk, "不勾：只顯示整理過的重點（載入摘要、預填／生成進度、速度、草稿接受率、錯誤）。\n"
+                  "勾選：照 server 原樣顯示每一行。\n不論勾不勾，完整原始輸出都存在 logs/。")
+        _b = ttk.Button(_bar, text="📂 完整 log", command=self._open_raw_log)
+        _b.pack(side="left", padx=4)
+        Tip(_b, "用記事本開啟這次 server 的完整原始輸出（logs/）")
+        _b = ttk.Button(_bar, text="清除畫面", command=self._log_clear)
+        _b.pack(side="left", padx=4)
+        Tip(_b, "只清掉這個視窗裡的文字，logs/ 的檔案不動")
+        _keep = ttk.Label(_bar, text=f"畫面保留最近 {LOG_VIEW_MAX} 行", foreground="#888")
+        _keep.pack(side="right", padx=6)
+        Tip(_keep, "畫面上超過 " + str(LOG_VIEW_MAX) + " 行就丟掉最舊的；每一行開頭是時間。\n"
+            + ("logs/ 的檔案：開 UI 時、每次啟動 server 時、之後每小時自動清理，"
+               f"只留最近 {llm_logview.LOG_KEEP} 份、{llm_logview.LOG_DAYS} 天內、"
+               f"合計不超過 {llm_logview.LOG_MAX_BYTES // 2 ** 20}MB（正在寫的那份不刪）；"
+               "每一行開頭有日期時間。" if llm_logview else "")
+            + "\n拖曳日誌上方的分隔線可以把日誌拉大，下次開啟會記住。")
+        self.log = scrolledtext.ScrolledText(logf, height=6, wrap="word")
+        self.log.pack(fill="both", expand=True)
+        self.log.tag_configure("ts", foreground="#888")
+
+    # ---------- 版面記憶（視窗大小、分隔線、進階視窗位置） ----------
+    def _ui_saved(self):
+        g = self._store.get("global", {}).get("ui") if isinstance(self._store.get("global"), dict) else None
+        return g if isinstance(g, dict) else {}
+
+    def _geometry_ok(self, g):
+        m = re.match(r"^(\d+)x(\d+)\+(-?\d+)\+(-?\d+)$", g or "")
+        if not m:
+            return False
+        w, h, x, y = map(int, m.groups())
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        return w >= 300 and h >= 200 and -w + 120 < x < sw - 120 and -20 < y < sh - 80
+
+    def _restore_window(self):
+        ui = self._ui_saved()
+        g = ui.get("geometry")
+        if isinstance(g, str) and self._geometry_ok(g):
+            self.root.geometry(g)
+        if ui.get("zoomed") is True:
+            try:
+                self.root.state("zoomed")
+            except tk.TclError:
+                pass
+
+    def _restore_sash(self, tries=0):
+        """分隔線：用上次的位置；第一次開啟時讓上半部剛好放下模型卡＋常用設定。"""
         try:
-            w.bind("<MouseWheel>", self._on_wheel)
-            for _c in w.winfo_children():
-                self._bind_wheel(_c)
-        except Exception:
+            ph = self.pane.winfo_height()
+            if ph < 100:
+                if tries < 40:
+                    self.root.after(50, self._restore_sash, tries + 1)
+                return
+            s = self._ui_saved().get("sash")
+            if not isinstance(s, int):
+                s = self._top_inner.winfo_reqheight() + 4
+            s = max(int(60 * self._f), min(s, ph - int(140 * self._f)))
+            self.pane.sashpos(0, s)
+        except tk.TclError:
             pass
+
+    def _ui_state(self):
+        ui = dict(self._ui_saved())
+        try:
+            st = self.root.state()
+            ui["zoomed"] = st == "zoomed"
+            if st == "normal":
+                ui["geometry"] = self.root.wm_geometry()
+            ui["sash"] = int(self.pane.sashpos(0))
+            if self._adv_placed and self.advwin.state() == "normal":
+                ui["adv_geometry"] = self.advwin.wm_geometry()
+        except tk.TclError:
+            pass
+        return ui
+
+    # ---------- 滾輪（平滑捲動） ----------
+    def _bind_wheel(self, w, cv):
+        """捲動區內每個子元件都接滾輪（Tk 滾輪事件不冒泡；也擋掉下拉選單被滾輪改值）。"""
+        try:
+            w.bind("<MouseWheel>", lambda e, c=cv: self._wheel(c, e))
+            for ch in w.winfo_children():
+                self._bind_wheel(ch, cv)
+        except tk.TclError:
+            pass
+
+    def _wheel(self, cv, e):
+        """以像素為單位平滑捲動：每一格（delta 120）捲 3 行，觸控板的小 delta 照比例捲。"""
+        Tip.hide_all(quiet=0.4)
+        try:
+            d = getattr(e, "delta", 0) or 0
+            if not d:
+                return "break"
+            total = float(self.root.tk.splitlist(cv.cget("scrollregion"))[3])
+            maxtop = max(0.0, total - cv.winfo_height())
+            base = cv._target if cv._target is not None else cv.canvasy(0)
+            cv._target = min(max(0.0, base - d / 120.0 * self._wheel_step), maxtop)
+            if cv._anim is None:
+                cv._anim = self.root.after(0, self._wheel_anim, cv)
+            return "break"
+        except (tk.TclError, IndexError, ValueError):
+            return "break"
+
+    def _wheel_anim(self, cv):
+        cv._anim = None
+        try:
+            if cv._target is None:
+                return
+            cur = cv.canvasy(0)
+            diff = cv._target - cur
+            if abs(diff) < 1:
+                cv._target = None
+                return
+            mv = diff * 0.4
+            mv = int(round(mv)) or (1 if diff > 0 else -1)
+            cv.yview_scroll(mv, "units")
+            if cv.canvasy(0) == cur:
+                cv._target = None
+                return
+            cv._anim = self.root.after(10, self._wheel_anim, cv)
+        except tk.TclError:
+            cv._target = None
 
     def _on_wheel_any(self, e):
-        """視窗層級攔截：只要滾輪不是落在日誌／彈出視窗上，就讓設定區捲動。
-        子控件自己已綁 _on_wheel 的情況（回傳 break）不會走到這裡，因此不會滾兩倍。"""
+        """縫隙處（沒有子元件的空白）也能捲：找出指標所在的捲動區。"""
         try:
-            _w = e.widget
-            _tl = _w.winfo_toplevel()
-            if _tl is not self.root:
-                return None                 # 在彈出的子視窗裡 → 不干預
-            if self._is_in_log(_w):
-                return None                 # 日誌自己捲，不去搶
-            return self._on_wheel(e)
-        except Exception:
-            return None
-
-    def _is_in_log(self, w):
-        """判斷某控件是不是「日誌」區的子控件（沿父鏈往上找）。"""
-        try:
-            _log = getattr(self, "log", None)
+            w = e.widget
+            if isinstance(w, str):
+                return None
+            if w.winfo_toplevel() not in (self.root, getattr(self, "advwin", None)):
+                return None
             while w is not None:
-                if w is _log:
-                    return True
+                if w is self.log:
+                    return None
+                for cv, inner, sb in self._scroll_canvases:
+                    if w is cv or w is inner or w is sb:
+                        return self._wheel(cv, e)
                 w = getattr(w, "master", None)
-        except Exception:
+        except (tk.TclError, AttributeError):
             pass
-        return False
+        return None
 
-    def _on_wheel(self, e):
-        try:
-            _lo, _hi = self._canvas.yview()
-            if _lo <= 0.0 and _hi >= 1.0:
-                return None            # 內容沒超過視窗高度 → 不搶滾輪
-            self._canvas.yview_scroll(-1 if getattr(e, "delta", 0) > 0 else 1, "units")
-            return "break"
-        except Exception:
-            return None
+    # ---------- 模型狀態列 ----------
+    def _resolve_drafter(self, mp=None):
+        """回傳 (草稿路徑 or None, spec or None, 來源說明)。"""
+        sel = self._drafter_map.get(self.drafter.get(), "")
+        if sel == "-":
+            return None, None, "已指定不使用"
+        mp = mp or self.model_path()
+        if sel and draft_format_ok(mp, sel):
+            return sel, spec_for_drafter(sel, self._model_extra(sel)), "手動指定"
+        if sel:                              # 選的草稿格式不符：不改選單，啟動時改用自動配對
+            dr, spec = guess_drafter(mp, self._model_extra(mp))
+            return (dr, spec, "所選草稿格式不符，啟動時改用自動配對") if dr else \
+                   (None, None, "所選草稿格式不符，自動配對也找不到")
+        dr, spec = guess_drafter(mp, self._model_extra(mp))
+        return (dr, spec, "自動配對") if dr else (None, None, "自動配對：找不到")
+
+    def _sync_model_status(self, *_a):
+        self._apply_engine_ui()
+        self._update_adv_title()
+        if hasattr(self, "lbl_adv_sum"):
+            self._refresh_adv_summary()
+        p = self.model_path()
+        if not p:
+            self.lbl_model.config(text="（清單裡沒有模型：把 .gguf 放進 LLM-MODELS，或按「➕ 添加」）", foreground="#b00")
+            return
+        if not os.path.exists(p):
+            self.lbl_model.config(text="!! 找不到這個模型檔", foreground="#b00")
+            return
+        _dsel = self._drafter_map.get(self.drafter.get(), "")
+        _fmt_warn = "" if draft_format_ok(p, _dsel) else (
+            f"｜⚠ 草稿 {os.path.basename(_dsel)} 不是{'EXL3 資料夾' if llm_exl3.is_exl3(p) else ' GGUF 檔'}，"
+            "跟這個主模型不能搭；啟動時改用自動配對")
+        if llm_exl3.is_exl3(p):
+            _st = self._exl3_status(p)
+            if _fmt_warn:
+                _st = {"text": _st["text"] + _fmt_warn, "foreground": "#b70"}
+            self.lbl_model.config(**_st)
+            return
+        dr, spec, how = self._resolve_drafter(p)
+        gib = os.path.getsize(p) / 2 ** 30
+        warn = ""
+        if "gemma" in os.path.basename(p).lower() and not self.jinja.get():
+            warn = "｜⚠ Gemma 需要 Jinja 聊天模板，請在「常用設定」勾 Jinja 聊天模板"
+        _arch = gguf_arch(p)
+        _allow = RUNTIME_ARCH.get(_arch)
+        if _allow is not None and os.path.basename(self.server_dir()).lower() not in _allow:
+            _hint = ("請把「執行檔」切到支援的那套" if _allow else
+                     ("目前的執行檔都不支援" if len(RUNTIMES) > 1 else "目前這套執行檔不支援") + "，按啟動會直接失敗")
+            warn += "｜⚠ 這顆模型是 " + _arch + " 架構：" + _hint
+        warn += _fmt_warn
+        _vis = self.adv["vision"].get()
+        warn_vis = ""
+        if _vis in ("gpu", "ram"):
+            _mm = find_mmproj(p)
+            warn_vis = (f"｜視覺：{'顯卡' if _vis == 'gpu' else 'RAM'}（{os.path.basename(_mm)}）" if _mm
+                        else "｜⚠ 視覺：找不到配這顆模型的 mmproj 檔 → 只聊文字")
+        if dr and not os.path.exists(dr):
+            warn += "｜⚠ 指定的草稿模型檔不存在"
+        elif dr:
+            _mm = drafter_mismatch(p, dr)
+            if _mm:
+                warn += "｜⚠ " + _mm
+        spec_on = self.mode.get() == "dspark"
+        if not spec_on and _dsel and _dsel != "-":
+            warn += "｜⚠ 目前是 Normal 模式，這個 DF 不會生效（要切「投機解碼」）"
+        if dr:
+            txt = f"✅ {gib:.2f} GiB｜DF：{os.path.basename(dr)}（{spec}）｜{how}"
+        elif self.drafter.get() == self._drafters[1]:
+            if spec_on:
+                _nl = gguf_mtp_layers(p)
+                txt = (f"✅ {gib:.2f} GiB｜不使用外掛 DF → 主模型內建 MTP（nextn_predict_layers={_nl}）" if _nl > 0
+                       else f"✅ {gib:.2f} GiB｜不使用外掛 DF，且主模型沒有內建 MTP → 純主模型解碼")
+            else:
+                txt = f"✅ {gib:.2f} GiB｜不使用草稿模型 → 純主模型解碼（Normal）"
+        else:
+            _nl = gguf_mtp_layers(p)
+            if spec_on and _nl > 0:
+                txt = f"✅ {gib:.2f} GiB｜自動配對沒有外掛草稿 → 用主模型內建 MTP（nextn_predict_layers={_nl}）"
+            else:
+                txt = f"✅ {gib:.2f} GiB｜找不到可搭配的草稿模型 → 投機解碼會自動改用 Normal"
+        if self.adv["hip_nograph"].get() == "1":
+            txt += "｜HIP Graph 已停用"
+        self.lbl_model.config(text=txt + warn_vis + warn,
+                              foreground="#b70" if (warn or "⚠" in warn_vis) else "#2a7")
+
+    @property
+    def _sync_model_fn(self):
+        return self._sync_model_status
 
     # ---------- 組參數 ----------
     def _model_extra(self, path):
@@ -1869,32 +2388,63 @@ class App:
                 return e
         return None
 
-    def _refresh_models(self, keep=None):
-        """重新掃描並更新下拉清單；keep = 想保留選取的模型路徑。"""
+    def _refresh_models(self, keep=None, quiet=False):
+        """重新掃描主模型清單；keep = 想保留選取的模型路徑。"""
+        for x in prune_missing_registry():
+            self._log(f"[模型] 檔案已不存在，移出清單：{x}\n")
         cur = keep or self._model_map.get(self.model.get()) or ""
-        self._models = build_model_list()
-        self._model_map = {d: p for d, p, _src, _e in self._models}
-        vals = [d for d, _p, _s, _e in self._models]
+        models = build_model_list()
+        vals = [d for d, _p, _s, _e in models]
+        if quiet and vals == list(self.cb_model.cget("values")):
+            return
+        self._models = models
+        self._model_map = {d: p for d, p, _src, _e in models}
         self.cb_model.config(values=vals)
         hit = next((d for d in vals
                     if os.path.normcase(self._model_map[d]) == os.path.normcase(cur)), "")
+        if cur and not hit:
+            self._log(f"[模型] 目前的主模型已不在清單（檔案被刪除或移走）：{os.path.basename(cur)}\n")
+            self._cur_key, self._cur_path, self._dirty = "", "", False
         self.model.set(hit or (vals[0] if vals else ""))
-        self._log(f"[模型] 清單已更新，共 {len(vals)} 個\n")
+        if not vals:
+            self._load_model_profile("", quiet=True)
+        self._log(f"[模型] 主模型清單已更新，共 {len(vals)} 個\n")
 
-    def _refresh_drafters(self, keep=None):
+    def _refresh_drafters(self, keep=None, quiet=False):
         """重新掃描草稿模型（DF）清單；keep = 想保留選取的草稿模型路徑。"""
         cur = keep or self._drafter_map.get(self.drafter.get()) or ""
-        self._drafters, self._drafter_map = build_drafter_list()
+        vals, mp = build_drafter_list()
+        if quiet and vals == list(self.cb_drafter.cget("values")):
+            return
+        self._drafters, self._drafter_map = vals, mp
         self.cb_drafter.config(values=self._drafters)
         if cur == "-":
             self.drafter.set(self._drafters[1])
         elif cur:
             hit = next((d for d, v in self._drafter_map.items()
                         if v and v != "-" and os.path.normcase(v) == os.path.normcase(cur)), "")
+            if not hit:
+                self._log(f"[模型] 選的草稿模型已不在（檔案被刪除或移走）：{os.path.basename(cur)}，改成自動配對"
+                          "（這顆模型存的設定要改就按 💾）\n")
             self.drafter.set(hit or self._drafters[0])
         else:
             self.drafter.set(self._drafters[0])
-        self._log(f"[模型] 草稿模型清單已更新，共 {len(self._drafters)} 項\n")
+        if not quiet:
+            self._log(f"[模型] 草稿模型清單已更新，共 {len(self._drafters)} 項\n")
+
+    def _rescan_all(self):
+        self._refresh_models()
+        self._refresh_drafters()
+
+    def _rescan_quiet(self):
+        """下拉選單打開前：清單有變（檔案新增／刪除）才更新，沒變不動。"""
+        try:
+            for x in prune_missing_registry():
+                self._log(f"[模型] 檔案已不存在，移出清單：{x}\n")
+            self._refresh_models(quiet=True)
+            self._refresh_drafters(quiet=True)
+        except Exception as e:
+            self._log(f"[模型] 更新清單失敗：{e}\n")
 
     def _add_model(self, kind="main"):
         """手動添加主模型或草稿模型（DF）：可複製到本資料夾，或只記錄原路徑到 models.json。"""
@@ -1999,89 +2549,92 @@ class App:
         self._log(f"[模型] 已加入{'草稿模型（DF）' if is_df else '主模型'}：{p}\n")
 
     def _delete_model(self):
-        """刪除個別「手動添加」的項目（主模型或草稿模型 DF；可只移除清單或連檔案刪）。"""
-        cand = []
+        """🗑（主模型列）：刪除目前選的主模型。"""
         lab = self.model.get()
-        p = self._model_map.get(lab)
-        src = next((s for d, _p, s, _e in self._models if d == lab), "")
-        if p and src == "manual":
-            cand.append(("主模型", p))
-        dp = self._drafter_map.get(self.drafter.get(), "")
-        if dp and dp != "-" and self._model_extra(dp) is not None:
-            cand.append(("草稿模型（DF）", dp))
-        if not cand:
-            if p and src == "auto":
-                messagebox.showinfo(
-                    "這是自動掃描到的項目",
-                    f"{os.path.basename(p)}\n\n"
-                    f"它在 {LLM_MODELS} 裡面，是自動掃描來的，\n"
-                    "不是「手動添加」的項目，所以不能用這裡刪除。\n\n"
-                    "要讓它從清單消失，請自行把檔案移出資料夾\n（UI 不會替你刪掉自動掃描到的檔案）。")
-            else:
-                messagebox.showinfo("沒有可刪的項目",
-                                    "請先選一個「手動添加」的主模型或草稿模型（DF）。")
+        target = self._model_map.get(lab)
+        if not target:
+            messagebox.showinfo("沒有可刪的項目", "請先在主模型下拉選一顆模型。")
             return
-        if len(cand) > 1:
+        self._remove_item("主模型", target)
+
+    def _delete_drafter(self):
+        """🗑（草稿列）：刪除目前選的草稿模型。"""
+        target = self._drafter_map.get(self.drafter.get(), "")
+        if target in ("", "-"):
+            messagebox.showinfo("沒有可刪的項目",
+                                "「自動」和「不使用外掛 DF」不是檔案。\n請先在草稿 DF 下拉選要刪的草稿模型。")
+            return
+        self._remove_item("草稿模型（DF）", target)
+
+    def _remove_item(self, kind, target):
+        """刪除一個主模型或草稿：移出 models.json，視情況把檔案丟進資源回收桶。"""
+        name = os.path.basename(target.rstrip("\\/"))
+        exists = os.path.exists(target)
+        in_reg = self._model_extra(target) is not None
+        folder = os.path.normcase(os.path.dirname(os.path.abspath(target)))
+        scanned = folder in (os.path.normcase(LLM_MODELS), os.path.normcase(llm_exl3.model_root(BASE)))
+        files = model_files(target) if exists else []
+        if not exists:
+            if not messagebox.askokcancel(f"移除{kind}", f"{name}\n\n檔案已經不存在，要從清單移除嗎？"):
+                return
+            recycle = False
+        elif not os.path.isdir(target) and not target.lower().endswith(".gguf"):
+            # 例：被誤登記的 EXL3 資料夾內權重檔 —— 丟回收桶會毀掉整個 EXL3 模型，只移出清單
+            if not messagebox.askokcancel(
+                    f"移除{kind}",
+                    f"{target}\n\n這不是 GGUF 檔（可能是 EXL3 模型資料夾裡的權重檔被誤加進清單）。\n"
+                    "按「確定」只從清單移除，檔案不動。"):
+                return
+            recycle = False
+        elif scanned or not in_reg:
+            listing = "\n".join("  " + os.path.basename(f) for f in files[:8])
+            if not messagebox.askokcancel(
+                    f"刪除{kind}",
+                    f"{name}\n\n它在 {os.path.dirname(target)} 裡，清單是掃描這個資料夾來的，"
+                    "要讓它從清單消失就得把檔案移走。\n\n"
+                    f"按「確定」把下列 {len(files)} 個項目丟進資源回收桶（可還原）：\n{listing}"):
+                return
+            recycle = True
+        else:
             ans = messagebox.askyesnocancel(
-                "要刪除哪一個？",
-                "主模型與草稿模型都是「手動添加」的項目：\n\n"
-                f"「是」= 刪除主模型：{os.path.basename(cand[0][1])}\n"
-                f"「否」= 刪除草稿模型：{os.path.basename(cand[1][1])}\n"
-                "「取消」= 什麼都不做")
+                f"刪除{kind}",
+                f"{name}\n\n手動添加的項目（檔案在 {os.path.dirname(target)}）。\n\n"
+                "【是】從清單移除，並把檔案丟進資源回收桶（可還原）\n"
+                "【否】只從清單移除，檔案保留\n【取消】不刪除")
             if ans is None:
                 return
-            kind, target = cand[0] if ans else cand[1]
-        else:
-            kind, target = cand[0]
-        inside = os.path.normcase(os.path.dirname(os.path.abspath(target))) == os.path.normcase(LLM_MODELS)
-        if not target.lower().endswith(".gguf"):
-            # 例：被誤登記成草稿的 EXL3 資料夾內 model.safetensors —— 丟回收桶會毀掉整個 EXL3 模型，只准移出清單
-            if not messagebox.askokcancel(
-                    f"移除清單項目（{kind}）",
-                    f"{target}\n\n這不是 GGUF 檔（可能是 EXL3 模型資料夾裡的權重檔被誤加進清單）。\n"
-                    "按「確定」只從清單移除，檔案不動（刪掉它會讓那個 EXL3 模型無法使用）。"):
+            recycle = bool(ans)
+        if in_reg:
+            reg = [e for e in load_registry() if os.path.normcase(e["path"]) != os.path.normcase(target)]
+            if not save_registry(reg):
+                messagebox.showerror("儲存失敗", f"無法寫入\n{REGISTRY}")
                 return
-            ans = False
-            inside = False
+        failed = []
+        if recycle:
+            for f in files:
+                if _to_recycle_bin(f):
+                    self._log(f"[模型] 已丟進資源回收桶（可還原）：{f}\n")
+                else:
+                    failed.append(f)
+        if failed:
+            messagebox.showerror("無法丟進資源回收桶",
+                                 "下列檔案還在（可能正被 server 使用），請先停止 server 再刪：\n"
+                                 + "\n".join(failed[:8]))
         else:
-            ans = None
-        if ans is None:
-            ans = messagebox.askyesnocancel(
-                f"刪除手動添加的{kind}",
-                f"{os.path.basename(target)}\n\n"
-                + ("⚠ 這個檔案就在程式資料夾內。\n"
-                   "  只從清單移除沒有用，下次掃描會再自動撿回來（看起來就像刪不掉）。\n\n" if inside else "")
-                + "「是」= 從清單移除，並把檔案丟進資源回收桶（可還原）\n"
-                + ("「否」= 只從清單移除（此檔在資料夾內，之後會被自動掃描加回來）\n" if inside
-                   else "「否」= 只從清單移除，檔案保留\n")
-                + "「取消」= 什麼都不做")
-        if ans is None:
-            return
-        reg = [e for e in load_registry()
-               if os.path.normcase(e["path"]) != os.path.normcase(target)]
-        if not save_registry(reg):
-            messagebox.showerror("儲存失敗", f"無法寫入\n{REGISTRY}")
-            return
-        self._log(f"[模型] 已從清單移除：{target}\n")
-        if ans:
-            if not os.path.exists(target):
-                self._log(f"[模型] 檔案已不存在，略過刪除：{target}\n")
-            elif _to_recycle_bin(target):
-                self._log(f"[模型] 已丟進資源回收桶（可還原）：{target}\n")
-            else:
-                messagebox.showerror(
-                    "無法丟進資源回收桶",
-                    f"{os.path.basename(target)}\n\n"
-                    "已從清單移除，但檔案還在。\n"
-                    "請自行到檔案總管刪除（UI 不做永久刪除，以免無法救回）。")
-        elif inside:
-            messagebox.showinfo(
-                "提醒：檔案還在資料夾內",
-                f"{os.path.basename(target)}\n\n"
-                "你選了「只從清單移除」，但這個檔案就在程式資料夾內，\n"
-                "下次重新整理時會再被自動掃描撿回來。\n\n"
-                "要讓它真的從清單消失，請改用「是」（丟資源回收桶）\n"
-                "或自行把檔案移出這個資料夾。")
+            self._log(f"[模型] 已從清單移除{kind}：{name}\n")
+        is_main = kind == "主模型"
+        if is_main and not failed:
+            key = model_key(target)
+            if key in self._store["models"]:
+                store = json.loads(json.dumps(self._store))
+                store["models"].pop(key, None)
+                if store.get("last_model") and model_key(store["last_model"]) == key:
+                    store["last_model"] = ""
+                if save_store(store):
+                    self._store = store
+                    self._log(f"[設定] 已一併刪除「{name}」存的設定\n")
+        if is_main and model_key(target) == self._cur_key:
+            self._cur_key, self._cur_path, self._dirty = "", "", False
         self._refresh_models()
         self._refresh_drafters()
 
@@ -2142,6 +2695,7 @@ class App:
             alive.append(item)
         if only is None:
             self._engine_widgets = alive
+            self._sync_exl3_tab(exl3)
         self._engine_is_exl3 = exl3
 
     def _exl3_rt(self):
@@ -2610,8 +3164,12 @@ class App:
             launch_env, gpu_note = prepare_llama_launch(cmd, BASE)
         except Exception as e:   # 預檢只是提示，出錯也照常啟動
             launch_env, gpu_note = os.environ.copy(), f"[GPU 預檢] ⚠ 預檢沒跑完（{e}），照常啟動\n"
+        if self.adv["hip_nograph"].get() == "1":
+            launch_env["GGML_CUDA_DISABLE_GRAPHS"] = "1"
         self._log("$ " + " ".join(cmd) + "\n")
         self._log(gpu_note)
+        if launch_env.get("GGML_CUDA_DISABLE_GRAPHS") == "1":
+            self._log("[穩定性] HIP Graph 已停用（GGML_CUDA_DISABLE_GRAPHS=1）：避開 hipGraphLaunch 崩潰，生成可能慢幾 %\n")
         if getattr(self, "_forced_fa", False):
             self._log("[注意] V cache 量化需要 Flash-Attn，已自動補上 -fa on\n")
         # KV 去哪裡＝講清楚（只提示，不改變行為）：ctx 大又沒勾 -nkvo 時，
@@ -2712,6 +3270,7 @@ class App:
 
     def stop(self):
         global proc
+        self._cancel_auto_restart()
         if proc and proc.poll() is None:
             self._log("[停止] 終止 PID %d\n" % proc.pid)
             proc._user_stopped = True
@@ -2758,6 +3317,23 @@ class App:
                 self._log(txt + "\n")
         threading.Thread(target=run, daemon=True).start()
 
+    def _prune_logs_tick(self):
+        """logs/ 依保留規則清掉舊檔（正在寫的那份不刪）；開 UI 時跑一次，之後每小時一次。"""
+        if getattr(self, "_closed", False) or llm_logview is None:
+            return
+        try:
+            gone = llm_logview.prune_logs(os.path.join(BASE, "logs"),
+                                          protect=[getattr(self, "_raw_log_path", "")])
+            if gone:
+                self._log(f"[日誌] logs/ 清掉 {len(gone)} 份舊 log（保留最近 {llm_logview.LOG_KEEP} 份、"
+                          f"{llm_logview.LOG_DAYS} 天內、合計 {llm_logview.LOG_MAX_BYTES // 2 ** 20}MB）\n")
+        except Exception as e:
+            self._log(f"[日誌] ⚠ 清理 logs/ 失敗：{e}\n")
+        try:
+            self.root.after(3600 * 1000, self._prune_logs_tick)
+        except tk.TclError:
+            pass
+
     def _open_raw_log(self):
         path = getattr(self, "_raw_log_path", "")
         if path and os.path.exists(path):
@@ -2768,11 +3344,14 @@ class App:
             os.startfile(d)
 
     def _reader(self, p, engine="llama"):
-        """讀 server 輸出：完整原始內容存 logs/；日誌區顯示整理後的重點（可勾「顯示原始輸出」切換）。"""
+        """讀 server 輸出：完整原始內容存 logs/；日誌區顯示整理後的重點（可勾「顯示原始輸出」切換）。
+        程序異常結束時解讀結束碼並給建議。"""
         digest = raw = tail = None
+        cap = getattr(llm_logview, "LOG_MAX_BYTES", 50 * 2 ** 20)
+        written = 0
         if llm_logview is not None:
             digest = llm_logview.Exl3Digest() if engine == "exl3" else llm_logview.LlamaDigest()
-            tail = llm_logview.Tail()
+            tail = llm_logview.Tail(80)
             try:
                 raw, path = llm_logview.open_raw_log(BASE, engine)
                 self._raw_log_path = path
@@ -2785,8 +3364,16 @@ class App:
                 line = b.decode("utf-8", "replace")
                 if raw is not None:
                     try:
-                        raw.write(line)
+                        _now = time.time()
+                        s = (time.strftime("%m-%d %H:%M:%S", time.localtime(_now))
+                             + f".{int(_now * 1000) % 1000:03d}  " + line.rstrip("\r\n") + "\n")
+                        raw.write(s)
                         raw.flush()
+                        written += len(s.encode("utf-8", "replace"))
+                        if written > cap:
+                            raw.write(f"[日誌] 這份 log 已達 {cap // 2 ** 20}MB，之後的輸出只顯示在畫面上\n")
+                            raw.close()
+                            raw = None
                     except (OSError, ValueError):
                         raw = None
                 if digest is None:
@@ -2794,7 +3381,7 @@ class App:
                     continue
                 tail.add(line)
                 shown = digest.feed(line)
-                if getattr(self, "_raw_view", False):
+                if self._raw_view:
                     self._log(line)
                 else:
                     for o in shown:
@@ -2812,36 +3399,68 @@ class App:
                 code = p.poll()
             if raw is not None:
                 raw.close()
-            if tail is not None and code not in (0, None) and not getattr(p, "_user_stopped", False) \
-                    and not getattr(self, "_raw_view", False):
-                self._log("[程序異常結束] exit=%s，最後幾行原始輸出：\n" % code
-                          + "\n".join("  " + x for x in tail.q) + "\n")
+            user_stopped = getattr(p, "_user_stopped", False)
+            p._exit_code = code
+            p._crashed = (not user_stopped) and is_crash_code(code)
+            if code not in (0, None) and not user_stopped:
+                lines = list(tail.q) if tail is not None else []
+                info = explain_exit(code, lines)
+                msg = [f"[程序異常結束] exit={code}｜{info['title']}", "  原因：" + info["reason"]]
+                if info["frames"]:
+                    msg.append("  崩潰位置：" + " ← ".join(f"{f}（{d}）" for d, f in info["frames"][:4]))
+                msg += ["  建議：" + a for a in info["advice"]]
+                if info["hip_graph"] and self.adv["hip_nograph"].get() == "1":
+                    msg.append("  （這次已經停用 HIP Graph 仍然崩潰：請換一套執行檔或回報 llama.cpp）")
+                if lines and not self._raw_view:
+                    msg.append("  最後幾行原始輸出：")
+                    msg += ["    " + x[:220] for x in lines[-12:]]
+                self._log("\n".join(msg) + "\n")
             self._log("[程序結束]\n")
             events = getattr(self, "_ui_events", None)
             if events is not None:
                 events.put(("process_exit", p))
 
     def _log(self, s):
-        """任何執行緒都可呼叫；實際 Tk 寫入只在主執行緒的 drain 執行。"""
+        """任何執行緒都可呼叫；記下當下時間，實際 Tk 寫入只在主執行緒的 drain 執行。"""
         events = getattr(self, "_ui_events", None)
         if events is not None:
-            events.put(("log", str(s)))
+            events.put(("log", (time.strftime("%H:%M:%S"), str(s))))
+
+    def _log_insert(self, s, ts=None):
+        """寫進日誌畫面（一律往下加）；每一行開頭加上時間。"""
+        at_bottom = self.log.yview()[1] >= 0.999   # 往上翻舊紀錄時不拉回底部
+        ts = ts or time.strftime("%H:%M:%S")
+        for piece in s.splitlines(keepends=True):
+            if getattr(self, "_log_bol", True) and piece.strip():
+                self.log.insert("end", ts + "  ", "ts")
+            self.log.insert("end", piece)
+            self._log_bol = piece.endswith("\n")
+        if at_bottom:
+            self.log.see("end")
+
+    def _log_clear(self):
+        self.log.delete("1.0", "end")
+        self._log_bol = True
+
+    def _log_trim(self):
+        n = int(self.log.index("end-1c").split(".")[0])
+        if n > LOG_VIEW_MAX:
+            self.log.delete("1.0", f"{n - LOG_VIEW_MAX + 1}.0")
 
     def _drain_ui_events(self):
         global proc
         if getattr(self, "_closed", False):
             return
         try:
-            while True:
-                kind, payload = self._ui_events.get_nowait()
+            for _i in range(800):
+                try:
+                    kind, payload = self._ui_events.get_nowait()
+                except queue.Empty:
+                    break
                 if kind == "log":
-                    # 只有原本就停在最底部才跟著捲；往上滑看舊紀錄時不拉回去
-                    _at_bottom = self.log.yview()[1] >= 0.999
-                    self.log.insert("end", payload)
-                    if _at_bottom:
-                        self.log.see("end")
+                    self._log_insert(payload[1], payload[0])
                 elif kind == "speed":
-                    if payload and hasattr(self, "lbl_speed"):
+                    if payload:
                         _t = f"上次請求：生成 {payload['tps']:.1f} tok/s"
                         if payload.get("pp_tps"):
                             _t += f"｜預填 {payload['pp_tps']:.0f} tok/s"
@@ -2860,11 +3479,43 @@ class App:
                         self.btn_start.config(state="normal")
                         self.btn_stop.config(state="disabled")
                         self.lbl.config(text=f"狀態：程序已結束（exit={child.poll()}）", foreground="#b00")
-        except queue.Empty:
-            pass
+                        if getattr(child, "_crashed", False):
+                            self._maybe_auto_restart()
+            self._log_trim()
         except (tk.TclError, RuntimeError):
             return
         self.root.after(100, self._drain_ui_events)
+
+    def _maybe_auto_restart(self):
+        """崩潰後自動重啟（有勾才做）：同一組設定、5 秒後；RESTART_LIMIT 內次數用完就停。"""
+        if self.adv["auto_restart"].get() != "1" or self._closed:
+            return
+        now = time.time()
+        n_max, window = RESTART_LIMIT
+        self._restart_times = [t for t in self._restart_times if now - t < window]
+        if len(self._restart_times) >= n_max:
+            self._log(f"[自動重啟] {window // 60} 分鐘內已重啟 {n_max} 次，這次不再自動重啟；請先看上面的原因與建議\n")
+            return
+        self._restart_times.append(now)
+        self._log(f"[自動重啟] 5 秒後重新啟動（{window // 60} 分鐘內第 {len(self._restart_times)}/{n_max} 次；按「■ 停止」可取消）\n")
+        self.lbl.config(text="狀態：崩潰，5 秒後自動重啟…", foreground="#b60")
+        self._restart_after = self.root.after(5000, self._auto_restart_go)
+
+    def _auto_restart_go(self):
+        self._restart_after = None
+        if self._closed or (proc and proc.poll() is None) or self.external_pid:
+            return
+        self._log("[自動重啟] 重新啟動中\n")
+        self.start()
+
+    def _cancel_auto_restart(self):
+        if self._restart_after is not None:
+            try:
+                self.root.after_cancel(self._restart_after)
+            except tk.TclError:
+                pass
+            self._restart_after = None
+            self._log("[自動重啟] 已取消\n")
 
     # ---------- 狀態輪詢 ----------
     def _poll(self):
@@ -3023,52 +3674,43 @@ class App:
         return ""
 
 
-    # ---------- 設定記憶 / 儲存 ----------
-    def _persist_vars(self):
-        return [self.mode, self.ctx, self.ngl, self.ngld, self.ctk, self.ctv, self.rbud,
-                self.fa, self.nkvo, self.think, self.jinja, self.port, self.runtime,
-                self.model, self.drafter, self.more] + list(self.adv.values())
+    # ---------- 每模型設定（profiles.json） ----------
+    # 選哪顆模型，畫面就是哪顆模型存過的設定（執行檔、草稿、模式、全部參數、聊天模板檔、LoRA）。
+    # 「💾 存到此模型」才寫檔；切換模型或關閉視窗時有未存的變更會先問。
+    def _label_for(self, path):
+        """模型路徑 → 下拉清單裡的顯示字串（找不到回空字串）。"""
+        k = model_key(fix_path(path)) if path else ""
+        return next((lab for lab, p in self._model_map.items() if model_key(p) == k), "") if k else ""
 
-    def _collect_settings(self):
-        d = {"mode": self.mode.get(), "ctx": self.ctx.get(), "ngl": self.ngl.get(),
-             "ngld": self.ngld.get(), "ctk": self.ctk.get(), "ctv": self.ctv.get(),
-             "rbud": self.rbud.get(), "fa": self.fa.get(), "nkvo": self.nkvo.get(),
-             "think": self.think.get(), "jinja": self.jinja.get(),
-             "port": self.port.get(), "model": self.model.get(),
-             "runtime": self.runtime.get(),
-             "model_path": self.model_path(),
+    def _collect_profile(self):
+        d = {"mode": self.mode.get(), "ctx": self.ctx.get(), "ngl": self.ngl.get(), "ngld": self.ngld.get(),
+             "ctk": self.ctk.get(), "ctv": self.ctv.get(), "rbud": self.rbud.get(),
+             "fa": bool(self.fa.get()), "nkvo": bool(self.nkvo.get()), "think": self.think.get(),
+             "jinja": bool(self.jinja.get()), "runtime": self.runtime.get(),
              "drafter_path": self._drafter_map.get(self.drafter.get(), ""),
-             "more": bool(self.more.get()),
              "adv": {k: v.get() for k, v in self.adv.items()}}
         return d
 
-    # ---------- 模板（presets.json）：參數組合 + 模型綁定 ----------
-    # 模板＝完整組合：啟動設定、進階參數，再加上主模型與草稿模型（DF）的路徑。
-    # 埠不進模板。草稿路徑 "" = 自動配對、"-" = 不使用外掛 DF。
-    _TPL_KEYS = ("mode", "ctx", "ngl", "ngld", "ctk", "ctv", "rbud",
-                 "fa", "nkvo", "think", "jinja", "runtime", "model_path", "drafter_path")
-    # 綁定在「主模型」上的欄位：不進參數模板，各模型各記一份，新模型一律空白。
-    _MODEL_SCOPED_ADV = ("chattpl",)
+    def _state(self):
+        """dirty 比對用：這顆模型的設定＋選的模板＋全域的埠。"""
+        return self._collect_profile(), self.port.get().strip(), self._tpl_name()
 
-    def _tpl_snapshot(self):
-        """把「目前 UI 上的主模型、草稿模型、啟動設定＋進階參數」抓成一份模板內容。"""
-        cur = self._collect_settings()
-        snap = {k: cur[k] for k in self._TPL_KEYS}
-        snap["adv"] = {k: v.get() for k, v in self.adv.items()
-                       if k not in self._MODEL_SCOPED_ADV}
-        return snap
+    def _tpl_name(self):
+        """目前選的模板名；「不使用模板」或模板已不存在回空字串。"""
+        tv = getattr(self, "tpl", None)
+        n = tv.get() if tv is not None else ""
+        return n if n in self._store["templates"] else ""
 
     def _select_drafter_path(self, dp):
-        """依路徑選草稿模型（"" = 自動、"-" = 不使用）；清單沒有的路徑補一項 [記憶]。"""
+        """依路徑選草稿模型（"" = 自動、"-" = 不使用）；檔案還在但清單沒有的路徑補一項 [記憶]。"""
         if dp in ("", "-"):
             self.drafter.set(self._drafters[0] if dp == "" else self._drafters[1])
             return
         dp = fix_path(dp)
         hit = next((k for k, v in self._drafter_map.items()
                     if v and v != "-" and os.path.normcase(v) == os.path.normcase(dp)), "")
-        if not hit:      # 記住的 DF 不在清單（改檔名／搬位置）→ 補一項，別讓記憶消失
-            label = ("[記憶] " + os.path.basename(dp)
-                     + ("" if os.path.exists(dp) else "（檔案不在）"))
+        if not hit:      # 記住的 DF 不在清單（改檔名／搬位置）→ 補一項，記憶不會消失
+            label = "[記憶] " + os.path.basename(dp)
             if label not in self._drafters:
                 self._drafters.append(label)
                 self._drafter_map[label] = dp
@@ -3076,497 +3718,394 @@ class App:
             hit = label
         self.drafter.set(hit)
 
-    def _tpl_select_model(self, tpl, name):
-        """手動選模板：把主模型換成模板記錄的那顆。回傳是否換了。"""
-        mp = tpl.get("model_path")
-        if not isinstance(mp, str) or not mp:
-            return False
-        mp = fix_path(mp)
-        hit = next((lab for lab, p in self._model_map.items()
-                    if os.path.normcase(p) == os.path.normcase(mp)), "")
-        if not hit:
-            self._log(f"[模板] ⚠「{name}」記錄的主模型不在清單：{mp}（主模型維持不變）\n")
-            return False
-        if hit == self.model.get():
-            return False
-        self._tpl_picking = True        # 換模型時不要再自動套「該模型綁定的模板」
-        try:
-            self.model.set(hit)
-        finally:
-            self._tpl_picking = False
-        return True
-
-    def _tpl_apply_drafter(self, tpl, mp):
-        """套用模板記錄的草稿模型；格式跟主模型不合（EXL3／GGUF 混用）就不換。"""
-        dp = tpl.get("drafter_path")
-        if not isinstance(dp, str):
-            return False
-        if dp not in ("", "-") and not draft_format_ok(mp, fix_path(dp)):
-            self._log(f"[模板] 草稿 {os.path.basename(dp)} 跟目前主模型格式不同，草稿維持不變\n")
-            return False
-        self._select_drafter_path(dp)
-        return True
-
-    def _tpl_apply(self, tpl):
-        """把模板內容套到 UI（只套模板有的欄位，缺的不動）。"""
-        for var, key in ((self.mode, "mode"), (self.ctx, "ctx"), (self.ngl, "ngl"),
-                         (self.ngld, "ngld"), (self.ctk, "ctk"), (self.ctv, "ctv"),
-                         (self.rbud, "rbud")):
-            if isinstance(tpl.get(key), str):
-                var.set(tpl[key])
+    def _apply_fields(self, d, adv_keys):
+        """把設定填進畫面。頂層欄位有才填；adv_keys 內的參數一律填（缺的用程式預設）。"""
+        for var, key in ((self.mode, "mode"), (self.ctx, "ctx"), (self.ngl, "ngl"), (self.ngld, "ngld"),
+                         (self.ctk, "ctk"), (self.ctv, "ctv"), (self.rbud, "rbud")):
+            if isinstance(d.get(key), str):
+                var.set(d[key])
         for var, key in ((self.fa, "fa"), (self.nkvo, "nkvo"), (self.jinja, "jinja")):
-            if isinstance(tpl.get(key), bool):
-                var.set(tpl[key])
-        # think 是字串（auto/on/off）；舊模板可能是 bool → 轉換相容
-        _th = tpl.get("think")
-        if isinstance(_th, bool):
-            self.think.set("on" if _th else "off")
-        elif isinstance(_th, str) and _th in ("auto", "on", "off"):
-            self.think.set(_th)
-        rt = tpl.get("runtime")
-        if isinstance(rt, str) and rt in [n for n, _d in RUNTIMES]:
-            self.runtime.set(rt)
-        adv = tpl.get("adv")
-        # 模板＝完整快照；舊模板缺少 adv 時也視為空快照，不能繼承前一模板。
-        if not isinstance(adv, dict):
-            adv = {}
-        for k, var in self.adv.items():
-            if k in self._MODEL_SCOPED_ADV:
-                continue                # 聊天模板檔跟著主模型走（chattpl_of），不隨參數模板套用
-            var.set(adv[k] if isinstance(adv.get(k), str) else "")
+            if isinstance(d.get(key), bool):
+                var.set(d[key])
+        if d.get("think") in ("auto", "on", "off"):
+            self.think.set(d["think"])
+        adv = d.get("adv") if isinstance(d.get("adv"), dict) else {}
+        for k in adv_keys:
+            v = adv.get(k)
+            self.adv[k].set(v if isinstance(v, str) else self._adv_defaults.get(k, ""))
         if not self.adv["vision"].get():
             self.adv["vision"].set("off")
-        if "parallel" in self.adv and not self.adv["parallel"].get():
+        if not self.adv["parallel"].get():
             self.adv["parallel"].set("2")
 
+    def _apply_profile(self, prof):
+        """整份模型設定填進畫面（含執行檔、草稿）。回傳要寫進日誌的提醒。"""
+        notes = []
+        prof = {**self._defaults, **{k: v for k, v in prof.items() if k != "adv"},
+                "adv": prof.get("adv") if isinstance(prof.get("adv"), dict) else {}}
+        self._apply_fields(prof, list(self.adv))
+        rt = prof.get("runtime")
+        names = [n for n, _d in RUNTIMES]
+        if isinstance(rt, str) and rt in names:
+            self.runtime.set(rt)
+        else:
+            self.runtime.set(self._defaults["runtime"])
+            if isinstance(rt, str) and rt:
+                notes.append(f"記住的執行檔 {rt} 已不存在，改用 {self.runtime.get()}")
+        dp = prof.get("drafter_path")
+        dp = dp if isinstance(dp, str) else ""
+        if dp not in ("", "-") and not os.path.exists(fix_path(dp)):
+            notes.append(f"記住的草稿模型 {os.path.basename(dp)} 已不存在，改成自動配對")
+            dp = ""
+        self._select_drafter_path(dp)
+        return notes
+
+    def _load_model_profile(self, path, quiet=False):
+        """畫面換成這顆模型的設定；沒存過就是程式預設值。"""
+        key = model_key(path)
+        prof = self._store["models"].get(key) if key else None
+        prev = self._applying
+        self._applying = True
+        try:
+            notes = self._apply_profile(prof if isinstance(prof, dict) else self._defaults)
+        finally:
+            self._applying = prev
+        self._cur_key, self._cur_path = key, path
+        self._has_profile = isinstance(prof, dict)
+        if hasattr(self, "cb_tpl"):
+            self.tpl.set(self._tpl_for_profile(prof))
+            self._tpl_last = self._tpl_name()
+        self._lora_applied = None
+        self._lora_try_ts = 0
+        self._baseline = self._state()
+        self._dirty = False
+        # 存的內容跟畫面對不上（執行檔／草稿已不在）→ 標成未儲存，按 💾 才把修正寫回
+        self._force_dirty = bool(notes) and self._has_profile
+        self._update_dirty()
+        self._sync_model_status()
+        name = os.path.basename(path) if path else ""
+        for n in notes:
+            self._log(f"[設定] ⚠ {name}：{n}\n")
+        if not quiet and path:
+            self._log(f"[設定] 已載入「{name}」的設定\n" if self._has_profile else
+                      f"[設定] 「{name}」還沒存過設定，目前是預設值（可套用參數模板，調好後按 💾 存到這顆模型）\n")
+
+    def _on_model_change(self, *_a):
+        """使用者換主模型：有未存的變更先問，再載入新模型的設定。"""
+        if self._applying:
+            return
+        new = self.model_path()
+        if model_key(new) == self._cur_key:
+            self._sync_model_status()
+            return
+        if self._dirty and self._cur_path:
+            ans = messagebox.askyesnocancel(
+                "切換模型前要儲存嗎？",
+                f"「{os.path.basename(self._cur_path)}」的設定有未儲存的變更。\n\n"
+                "【是】存到這顆模型後再切換\n【否】捨棄變更並切換\n【取消】留在目前的模型")
+            if ans is None:
+                back = self._label_for(self._cur_path)
+                if back:
+                    self._applying = True
+                    try:
+                        self.model.set(back)
+                    finally:
+                        self._applying = False
+                    return
+            elif ans and not self._save_profile_to(self._cur_key, self._cur_path):
+                messagebox.showerror("儲存失敗", f"無法寫入：\n{PROFILES_FILE}\n\n留在目前的模型，變更沒有遺失。")
+                back = self._label_for(self._cur_path)
+                if back:
+                    self._applying = True
+                    try:
+                        self.model.set(back)
+                    finally:
+                        self._applying = False
+                return
+        self._load_model_profile(new)
+        self._remember_last_model()
+
+    def _remember_last_model(self, layout=False):
+        """下次開 UI 回到這顆模型（只記模型，不動任何已存的參數）；layout＝連視窗大小、分隔線一起記。"""
+        changed = False
+        mp = self.model_path()
+        if mp and self._store.get("last_model") != mp:
+            self._store["last_model"] = mp
+            changed = True
+        if layout:
+            ui = self._ui_state()
+            if ui != self._ui_saved():
+                self._store.setdefault("global", {})["ui"] = ui
+                changed = True
+        if changed:
+            save_store(self._store)
+
+    def _mark_dirty(self, *_a):
+        if self._applying:
+            return
+        self._update_dirty()
+
+    def _update_dirty(self):
+        if self._baseline is not None:
+            self._dirty = self._state() != self._baseline or getattr(self, "_force_dirty", False)
+        if self._dirty:
+            txt, fg = "● 有未儲存的變更（按 💾 才會存到這顆模型）", "#b60"
+        elif self._has_profile:
+            txt, fg = "✔ 與這顆模型存的設定相同", "#2a7"
+        else:
+            txt, fg = "○ 這顆模型還沒存過設定（目前是預設值）", "#06c"
+        for lbl, btn in getattr(self, "_dirty_views", ()):
+            try:
+                lbl.config(text=txt, foreground=fg)
+                btn.config(state="normal" if self._dirty else "disabled")
+            except tk.TclError:
+                pass
+        self._tpl_update_state()
+
+    def _tpl_diff(self, name):
+        """目前參數跟模板不同的欄位（模板沒有的參數以程式預設比較，跟套用時一致）；沒有這個模板回 None。"""
+        t = self._store["templates"].get(name) if name else None
+        if not isinstance(t, dict):
+            return None
+        cur = template_from(self._collect_profile())
+        diff = [k for k in cur if k != "adv" and k in t and cur[k] != t[k]]
+        ta = t.get("adv") if isinstance(t.get("adv"), dict) else {}
+        diff += [k for k, v in cur["adv"].items() if ta.get(k, self._adv_defaults.get(k, "")) != v]
+        return diff
+
+    def _key_label(self, k):
+        return self._key_labels.get(k) or TOP_KEY_LABELS.get(k) or k
+
+    def _tpl_diff_vals(self, name, diff):
+        """不同的項目：[(名稱, 模板的值, 畫面上的值)]。"""
+        t = self._store["templates"].get(name) or {}
+        ta = t.get("adv") if isinstance(t.get("adv"), dict) else {}
+        cur = template_from(self._collect_profile())
+
+        def show(v):
+            return "空白" if v in ("", None) else ("勾" if v is True else "不勾" if v is False else str(v))
+        out = []
+        for k in diff or ():
+            if k in cur["adv"]:
+                now, was = cur["adv"][k], ta.get(k, self._adv_defaults.get(k, ""))
+            else:
+                now, was = cur.get(k), t.get(k)
+            out.append((self._key_label(k), show(was), show(now)))
+        return out
+
+    def _tpl_update_state(self):
+        lbl = getattr(self, "lbl_tpl_state", None)
+        if lbl is None:
+            return
+        name = self._tpl_name()
+        diff = self._tpl_diff(name)
+        self._tpl_tip.text = (f"畫面上的值跟模板「{name}」不同的項目：\n" + "\n".join(
+            f"{lab}：模板 {was}｜畫面 {now}" for lab, was, now in self._tpl_diff_vals(name, diff))
+            + "\n\n按「💾 存回模板」把模板改成畫面上的值。") if diff else ""
+        try:
+            if diff is None:
+                lbl.config(text="")
+                self.btn_tpl_save.config(state="disabled")
+            elif diff:
+                lbl.config(text=f"● 跟模板不同 {len(diff)} 項", foreground="#b60")
+                self.btn_tpl_save.config(state="normal")
+            else:
+                lbl.config(text="✔ 跟模板相同", foreground="#2a7")
+                self.btn_tpl_save.config(state="disabled")
+        except tk.TclError:
+            pass
+
+    def _save_profile_to(self, key, path):
+        """把畫面上的設定存成 key 這顆模型的設定（連同全域的埠）。"""
+        if not key:
+            return False
+        prof = self._collect_profile()
+        prof["path"] = path
+        prof["template"] = self._tpl_name()
+        store = json.loads(json.dumps(self._store))
+        store["models"][key] = prof
+        store["global"]["port"] = self.port.get().strip() or str(PORT)
+        store["last_model"] = path
+        if not save_store(store):
+            self._log(f"[設定] ⚠ 存檔失敗（無法寫入 {PROFILES_FILE}），設定還在畫面上，可以再按一次 💾\n")
+            return False
+        back = normalize_store(_read_json(PROFILES_FILE) or None)
+        if not back or back["models"].get(key) != prof:
+            self._log(f"[設定] ⚠ 存檔後讀回的內容不一致（{PROFILES_FILE}），請再按一次 💾\n")
+            return False
+        old = self._store["models"].get(key)
+        self._store = store
+        changed = []
+        if isinstance(old, dict):
+            for k in PROFILE_KEYS:
+                if old.get(k) != prof.get(k):
+                    changed.append(k)
+            oa, na = old.get("adv") or {}, prof["adv"]
+            changed += [k for k in na if oa.get(k, self._adv_defaults.get(k, "")) != na[k]]
+        what = (f"更新 {len(changed)} 項（{'、'.join(changed[:8])}{'…' if len(changed) > 8 else ''}）" if changed
+                else "內容沒有變" if isinstance(old, dict) else "第一次存")
+        self._log(f"[設定] 已存到「{os.path.basename(path)}」：{what}\n")
+        return True
+
+    def save_now(self):
+        """存目前這顆模型的設定。"""
+        mp = self.model_path()
+        if not mp:
+            return False
+        ok = self._save_profile_to(model_key(mp), mp)
+        if ok:
+            self._has_profile = True
+            self._force_dirty = False
+            self._baseline = self._state()
+            self._update_dirty()
+        return ok
+
+    def _manual_save(self):
+        if not self.model_path():
+            messagebox.showwarning("沒有模型", "請先選一個主模型。")
+            return
+        if not self.save_now():
+            messagebox.showerror("儲存失敗", f"無法寫入：\n{PROFILES_FILE}")
+
+    def _revert_profile(self):
+        """放棄未存的修改，回到這顆模型已存的設定（埠回到已存的值）。"""
+        if not self._dirty:
+            return
+        prev = self._applying
+        self._applying = True
+        try:
+            self.port.set(self._store["global"].get("port") or str(PORT))
+        finally:
+            self._applying = prev
+        self._load_model_profile(self.model_path(), quiet=True)
+        self._log("[設定] 已還原成這顆模型存的設定\n")
+
+    # ---------- 參數模板 ----------
+    # 只有參數，不含模型、草稿、執行檔、聊天模板檔、LoRA；套到目前這顆模型上，按 💾 才存。
+    def _tpl_refresh_ui(self, select=None):
+        names = sorted(self._store["templates"], key=str.lower)
+        self.cb_tpl.config(values=[TPL_NONE] + names)
+        cur = select if select is not None else self.tpl.get()
+        self.tpl.set(cur if cur in names else TPL_NONE)
+        self._tpl_last = self._tpl_name()
+        self._tpl_update_state()
+
+    def _tpl_for_profile(self, prof):
+        """這顆模型存設定時選的模板；沒選或模板已刪掉＝不使用模板。"""
+        name = prof.get("template") if isinstance(prof, dict) else None
+        return name if isinstance(name, str) and name in self._store["templates"] else TPL_NONE
+
+    def _tpl_save_back(self, name=None, ask=True):
+        """把畫面上的參數寫進模板（模板原本的值 → 畫面上的值）。回傳是否寫入。"""
+        name = name or self._tpl_name()
+        diff = self._tpl_diff(name)
+        if diff is None:
+            messagebox.showinfo("參數模板", "先在下拉選一個模板，或按「＋ 另存新模板」建立。")
+            return False
+        if not diff:
+            self._log(f"[模板] 「{name}」跟畫面上的參數相同，不用存\n")
+            return True
+        vals = self._tpl_diff_vals(name, diff)
+        lines = [f"{lab}：{was} → {now}" for lab, was, now in vals]
+        if ask and not messagebox.askyesno(
+                "存回模板",
+                f"把模板「{name}」改成畫面上的值？共 {len(diff)} 項（模板原本 → 改成）：\n\n"
+                + "\n".join(lines[:15]) + ("\n…" if len(lines) > 15 else "")
+                + "\n\n已經存過的各模型設定不會跟著變。"):
+            return False
+        store = json.loads(json.dumps(self._store))
+        store["templates"][name] = template_from(self._collect_profile())
+        if not save_store(store):
+            messagebox.showerror("儲存失敗", f"無法寫入：\n{PROFILES_FILE}")
+            return False
+        self._store = store
+        self._tpl_update_state()
+        self._log(f"[模板] 已更新「{name}」：" + "、".join(lines[:8]) + ("…" if len(lines) > 8 else "") + "\n")
+        return True
+
+    def _tpl_apply_selected(self):
+        """下拉選了模板：先處理舊模板上沒存的修改，再把新模板的參數填進來。"""
+        new = self._tpl_name()
+        old = getattr(self, "_tpl_last", "")
+        if new == old and new:
+            self._tpl_update_state()
+            return
+        diff = self._tpl_diff(old) if old else None
+        if diff and self._dirty:
+            ans = messagebox.askyesnocancel(
+                "切換模板前要存回嗎？",
+                f"畫面上的參數跟模板「{old}」不同 {len(diff)} 項（還沒存進模板）。\n\n"
+                f"【是】先把這些修改存回「{old}」，再切換\n【否】不存回，直接切換\n【取消】留在「{old}」")
+            if ans is None or (ans and not self._tpl_save_back(old, ask=False)):
+                self.tpl.set(old or TPL_NONE)
+                self._tpl_update_state()
+                return
+        self._tpl_last = new
+        if not new:
+            self._update_dirty()
+            self._log("[模板] 改成不使用模板（參數不變）" + ("，按 💾 存到此模型才會記住" if self._dirty else "") + "\n")
+            return
+        tpl = self._store["templates"][new]
+        keys = [k for k in self.adv if k not in TEMPLATE_SKIP_ADV]
+        before = self._collect_profile()
+        prev = self._applying
+        self._applying = True
+        try:
+            self._apply_fields(tpl, keys)
+            self._apply_engine_ui()
+        finally:
+            self._applying = prev
+        after = self._collect_profile()
+        n = sum(1 for k in after["adv"] if before["adv"].get(k) != after["adv"][k])
+        n += sum(1 for k in PROFILE_KEYS if before.get(k) != after.get(k))
+        self._update_dirty()
+        self._sync_model_status()
+        self._log(f"[模板] 已把「{new}」套到 {os.path.basename(self.model_path()) or '目前設定'}：改了 {n} 項"
+                  + ("（按 💾 存到此模型，下次選到這顆模型就是這份）" if self._dirty else "") + "\n")
+
+    def _tpl_save_as(self):
+        from tkinter import simpledialog
+        name = simpledialog.askstring("另存新模板", "新模板的名稱（跟現有模板同名會詢問是否覆蓋）",
+                                      initialvalue="", parent=self.root)
+        name = (name or "").strip()
+        if not name:
+            return
+        if name in self._store["templates"] and not messagebox.askyesno(
+                "覆蓋模板", f"模板「{name}」已存在，要用目前的參數覆蓋嗎？"):
+            return
+        store = json.loads(json.dumps(self._store))
+        store["templates"][name] = template_from(self._collect_profile())
+        if not save_store(store):
+            messagebox.showerror("儲存失敗", f"無法寫入：\n{PROFILES_FILE}")
+            return
+        self._store = store
+        self._tpl_refresh_ui(select=name)
+        self._log(f"[模板] 已存成參數模板「{name}」\n")
+
+    def _tpl_delete(self):
+        name = self.tpl.get()
+        if name not in self._store["templates"]:
+            return
+        if not messagebox.askyesno("刪除模板", f"要刪除參數模板「{name}」嗎？\n（各模型已存的設定不受影響）"):
+            return
+        store = json.loads(json.dumps(self._store))
+        store["templates"].pop(name, None)
+        if not save_store(store):
+            messagebox.showerror("儲存失敗", f"無法寫入：\n{PROFILES_FILE}")
+            return
+        self._store = store
+        self._tpl_refresh_ui(select="")
+        self._update_dirty()
+        self._log(f"[模板] 已刪除「{name}」\n")
+
     def _clear_lora_state(self):
-        """清除模板／模型專屬 LoRA，以及執行中套用狀態快取。"""
+        """清除 LoRA 欄位與執行中套用狀態快取。"""
         for key in ("lora", "lora_scale"):
             var = self.adv.get(key)
             if var is not None:
                 var.set("")
         self._lora_applied = None
         self._lora_try_ts = 0
-
-    _TPL_NONE = "（不使用模板）"
-
-    def _tpl_current_name(self):
-        """目前下拉選的模板名；選到「不使用模板」時回傳空字串。"""
-        if not hasattr(self, "tpl"):
-            return ""
-        v = self.tpl.get()
-        return "" if v in ("", self._TPL_NONE) else v
-
-    def _tpl_store_current(self, name=None, quiet=False):
-        """把目前設定存回（指定或目前的）模板。"""
-        name = name or self._tpl_current_name()
-        if not name or name not in self._presets["templates"]:
-            return False
-        self._presets["templates"][name] = self._tpl_snapshot()
-        ok = save_presets(self._presets)
-        if not quiet:
-            self._log(f"[模板] {'已存回' if ok else '⚠ 存檔失敗：'}「{name}」\n")
-        return ok
-
-    def _tpl_refresh_ui(self):
-        """把模板清單同步到下拉選單。"""
-        if not hasattr(self, "cb_tpl"):
-            return
-        names = [self._TPL_NONE] + sorted(self._presets["templates"])
-        self.cb_tpl.config(values=names)
-        cur = self._tpl_current_name()
-        if cur and cur in self._presets["templates"]:
-            self.tpl.set(cur)
-        else:
-            self.tpl.set(self._TPL_NONE)
-        self._tpl_status()
-
-    def _tpl_status(self, note=""):
-        """模板區右側狀態列的唯一寫入點（避免多處覆蓋彼此的文字）。"""
-        if not hasattr(self, "lbl_tpl"):
-            return
-        dm = self._presets.get("default_model", "") if hasattr(self, "_presets") else ""
-        base = (f"預設模型：{os.path.basename(dm)}" if isinstance(dm, str) and dm else "尚未設定預設模型")
-        self.lbl_tpl.config(text=base + (f"　｜　{note}" if note else ""))
-
-    def _tpl_on_pick(self, *_a):
-        """使用者從下拉手動選模板 → 立即套用。"""
-        if getattr(self, "_loading", False) or getattr(self, "_tpl_busy", False):
-            return
-        name = self.tpl.get()
-        if name in ("", self._TPL_NONE):
-            self._tpl_busy = True
-            try:
-                self._clear_lora_state()
-            finally:
-                self._tpl_busy = False
-            self._tpl_note = ""
-            self._log("[模板] 已停用模板並清除模板 LoRA\n")
-            return
-        tpl = self._presets["templates"].get(name)
-        if not isinstance(tpl, dict):
-            return
-        self._tpl_busy = True
-        try:
-            # 先換主模型（模板＝完整組合），再套參數與草稿，避免被新模型的綁定模板蓋掉。
-            swapped = self._tpl_select_model(tpl, name)
-            self._tpl_apply(tpl)
-            self._tpl_apply_drafter(tpl, self.model_path())
-            self.tpl.set(name)
-        finally:
-            self._tpl_busy = False
-        if self._sync_model_fn:
-            self._sync_model_fn()
-        self._mark_dirty()
-        self._tpl_note = f"[模板] 已套用模板「{name}」\n"
-        _what = []
-        if swapped:
-            _what.append(f"主模型 {os.path.basename(self.model_path())}")
-        if isinstance(tpl.get("drafter_path"), str):
-            _what.append(f"草稿 {self.drafter.get()}")
-        _what.append(f"{len([k for k in (tpl.get('adv') or {}) if (tpl.get('adv') or {}).get(k)])} 項進階參數")
-        self._log(f"[模板] 已套用「{name}」（{'、'.join(_what)}）\n")
-
-    # ---------- 模型 ↔ 執行檔 記憶（presets.json 的 "runtime_of"）----------
-    # 每顆模型各自記住「上次用哪一套 llama-server」：切模型時自動還原。
-    # 優先序：模板的 runtime（有綁模板）> 這張記憶表 > 不動。
-    def _rt_key(self, path):
-        return os.path.normcase(path) if path else ""
-
-    def _rt_remember(self, *_a):
-        """使用者手動換執行檔 → 記到目前模型名下（下次選到它自動還原）。"""
-        if getattr(self, "_loading", False) or getattr(self, "_tpl_busy", False) \
-                or getattr(self, "_rt_busy", False):
-            return
-        mp = self.model_path()
-        if not mp:
-            return
-        rt = self.runtime.get()
-        if not rt:
-            return
-        table = self._presets.setdefault("runtime_of", {})
-        if table.get(self._rt_key(mp)) == rt:
-            return                      # 沒變就不寫檔
-        table[self._rt_key(mp)] = rt
-        self._presets["runtime_of"] = table
-        if save_presets(self._presets):
-            self._log(f"[執行檔] 已記住：{os.path.basename(mp)} → {rt}（下次選到它自動還原）\n")
-
-    def _rt_restore(self, path):
-        """把該模型記住的執行檔套回來。回傳是否有套用。"""
-        rt = self._presets.get("runtime_of", {}).get(self._rt_key(path))
-        if rt and rt in [n for n, _d in RUNTIMES] and self.runtime.get() != rt:
-            self._rt_busy = True
-            try:
-                self.runtime.set(rt)
-            finally:
-                self._rt_busy = False
-            return True
-        return False
-
-    # ---------- 模型 ↔ 聊天模板檔（presets.json 的 "chattpl_of"）----------
-    # 聊天模板檔只屬於選它的那顆模型：切模型時換成該模型記住的檔，沒記過＝空白（用內建模板）。
-    def _ct_sync(self, path):
-        """把主模型記住的聊天模板檔套到欄位；沒記錄就清空。"""
-        if "chattpl" not in self.adv:
-            return
-        ct = self._presets.get("chattpl_of", {}).get(self._rt_key(path), "") if path else ""
-        if self.adv["chattpl"].get() != ct:
-            self._ct_busy = True
-            try:
-                self.adv["chattpl"].set(ct)
-            finally:
-                self._ct_busy = False
-
-    def _ct_remember(self, *_a):
-        """使用者手動選／清聊天模板檔 → 記到目前主模型名下。"""
-        if getattr(self, "_loading", False) or getattr(self, "_tpl_busy", False) \
-                or getattr(self, "_ct_busy", False):
-            return
-        mp = self.model_path()
-        if not mp:
-            return
-        ct = self.adv["chattpl"].get().strip()
-        table = self._presets.setdefault("chattpl_of", {})
-        key = self._rt_key(mp)
-        if table.get(key, "") == ct:
-            return
-        if ct:
-            table[key] = ct
-        else:
-            table.pop(key, None)
-        save_presets(self._presets)
-
-    def _tpl_on_model_change(self, *_a, force=False):
-        """切換主模型 → 套用綁定模板；沒綁定就不套模板（只還原這顆模型記住的執行檔）。
-
-        force=True 用於「開機載入」：此時 trace 尚未生效，但仍要套用模板。
-        開機時（force）若沒綁模板不做任何事——保留使用者上次的執行檔選擇，
-        不要被「回到預設」的保底邏輯覆蓋掉。
-        """
-        if getattr(self, "_loading", False) and not force:
-            return
-        mp = self.model_path()
-        self._ct_sync(mp)
-        if not mp:
-            return
-        if getattr(self, "_tpl_picking", False):
-            # 手動選模板正在換主模型：參數與草稿由 _tpl_on_pick 接手套用。
-            self._tpl_model_key = os.path.normcase(os.path.abspath(mp))
-            return
-        model_key = os.path.normcase(os.path.abspath(mp))
-        model_changed = model_key != getattr(self, "_tpl_model_key", "")
-        if model_changed:
-            # LoRA 是基底模型專屬資產：模型真的換了時先清掉來源模型的 LoRA，
-            # 再由目的模型的綁定模板恢復自己的值。僅重掃同一路徑不會誤清。
-            self._tpl_busy = True
-            try:
-                self._clear_lora_state()
-            finally:
-                self._tpl_busy = False
-            self._tpl_model_key = model_key
-        name = self._presets["bind"].get(os.path.normcase(mp))
-        if not name:
-            name = self._presets["bind"].get(os.path.basename(mp))
-        src = "此模型綁定"
-        if name and name in self._presets["templates"]:
-            self._tpl_busy = True
-            try:
-                self.tpl.set(name)
-                self._tpl_apply(self._presets["templates"][name])
-                # 選模型自動套模板：主模型保持你選的那顆，草稿跟著模板換。
-                self._tpl_apply_drafter(self._presets["templates"][name], mp)
-            finally:
-                self._tpl_busy = False
-            self._tpl_note = f"[模板] 已自動套用「{name}」（{src}）\n"
-            self._log(f"[模板] 切換模型 → 自動套用{src}「{name}」\n")
-        else:
-            # 沒綁模板 → 至少把「這顆模型上次用的執行檔」還原回來，
-            # 否則會沿用上一顆模型的執行檔（例如切回 gemma 卻還在用 Bonsai/）。
-            self._tpl_busy = True
-            self.tpl.set(self._TPL_NONE)
-            self._tpl_busy = False
-            self._tpl_note = ""
-            if force:
-                self._rt_restore(mp)   # 開機且無綁模板 → 有記錄就還原，沒有就保留上次的執行檔
-                return
-            if not self._rt_restore(mp):
-                # 這顆模型從沒被記住過 → 回到預設（清單第一套），
-                # 不要沿用上一顆模型的執行檔。
-                # 開機（force）時不套：保留使用者上次的選擇。
-                _dflt = RUNTIMES[0][0] if RUNTIMES else ""
-                if (not force) and _dflt and self.runtime.get() != _dflt:
-                    self._rt_busy = True
-                    try:
-                        self.runtime.set(_dflt)
-                    finally:
-                        self._rt_busy = False
-                    self._log(f"[執行檔] 切換模型 → 這顆沒記錄，回到預設執行檔：{_dflt}\n")
-
-    def _tpl_save_as(self):
-        """把目前設定另存成新模板。"""
-        from tkinter import simpledialog
-        name = simpledialog.askstring("另存模板", "模板名稱",
-                                      parent=self.root)
-        if not name:
-            return
-        name = name.strip()
-        if not name:
-            return
-        if name in self._presets["templates"] and not messagebox.askyesno(
-                "覆蓋模板", f"模板「{name}」已存在，要覆蓋嗎？"):
-            return
-        self._presets["templates"][name] = self._tpl_snapshot()
-        if save_presets(self._presets):
-            self.tpl.set(name)
-            self._tpl_refresh_ui()
-            self.tpl.set(name)
-            self._log(f"[模板] 已另存模板「{name}」\n")
-        else:
-            messagebox.showerror("儲存失敗", "無法寫入 presets.json")
-
-    def _tpl_bind(self):
-        """把「目前選的主模型」綁到「目前選的模板」。"""
-        mp = self.model_path()
-        if not mp:
-            messagebox.showwarning("沒有模型", "請先在主模型欄位選一個模型。")
-            return
-        name = self._tpl_current_name()
-        if not name:
-            messagebox.showwarning("沒有模板", "請先在上面的下拉選一個模板（或用「另存模板」建立）。")
-            return
-        self._presets["bind"][os.path.normcase(mp)] = name
-        if save_presets(self._presets):
-            self._log(f"[模板] 已綁定：{os.path.basename(mp)} → 「{name}」（以後選到它會自動套用）\n")
-            if self._sync_model_fn:
-                self._sync_model_fn()
-        else:
-            messagebox.showerror("儲存失敗", "無法寫入 presets.json")
-
-    def _tpl_unbind(self):
-        """解除目前主模型的模板綁定。"""
-        mp = self.model_path()
-        if not mp:
-            return
-        hit = [k for k in self._presets["bind"] if k == os.path.normcase(mp)
-               or k == os.path.basename(mp)]
-        if not hit:
-            messagebox.showinfo("沒有綁定", f"{os.path.basename(mp)} 目前沒有綁定任何模板。")
-            return
-        for k in hit:
-            self._presets["bind"].pop(k, None)
-        if save_presets(self._presets):
-            self._log(f"[模板] 已解除綁定：{os.path.basename(mp)}\n")
-            self._tpl_note = ""
-            self._tpl_model_key = ""  # 立即重新解析：清除原模板 LoRA
-            self._tpl_on_model_change()
-            if self._sync_model_fn:
-                self._sync_model_fn()
-
-    def _model_set_default(self):
-        """把目前主模型設為「預設模型」（開啟 UI 先選它）；已是預設再按一次＝取消。"""
-        mp = self.model_path()
-        if not mp:
-            messagebox.showwarning("沒有模型", "請先在主模型欄位選一個模型。")
-            return
-        cur = self._presets.get("default_model", "")
-        if isinstance(cur, str) and cur and os.path.normcase(cur) == os.path.normcase(mp):
-            self._presets["default_model"] = ""
-            msg = f"[模型] 已取消預設模型：{os.path.basename(mp)}\n"
-        else:
-            self._presets["default_model"] = mp
-            msg = f"[模型] 已把 {os.path.basename(mp)} 設為預設模型（開啟 UI 先選它）\n"
-        if save_presets(self._presets):
-            self._log(msg)
-            self._tpl_status()
-        else:
-            messagebox.showerror("儲存失敗", "無法寫入 presets.json")
-
-    def _tpl_delete(self):
-        """刪除目前選的模板。"""
-        name = self._tpl_current_name()
-        if not name:
-            return
-        if not messagebox.askyesno("刪除模板", f"要刪除模板「{name}」嗎？\n"
-                                   "（有綁定它的模型會自動改回不套用）"):
-            return
-        self._presets["templates"].pop(name, None)
-        for k in [k for k, v in self._presets["bind"].items() if v == name]:
-            self._presets["bind"].pop(k, None)
-        if save_presets(self._presets):
-            self._log(f"[模板] 已刪除模板「{name}」\n")
-            self._tpl_refresh_ui()
-            self._tpl_model_key = ""  # 若目前模型剛失去此模板，立刻清除／改套預設
-            self._tpl_on_model_change()
-
-    def _apply_settings(self, d):
-        for var, key in ((self.mode, "mode"), (self.ctx, "ctx"), (self.ngl, "ngl"),
-                         (self.ngld, "ngld"), (self.ctk, "ctk"), (self.ctv, "ctv"),
-                         (self.rbud, "rbud"), (self.port, "port")):
-            if isinstance(d.get(key), str):
-                var.set(d[key])
-        for var, key in ((self.fa, "fa"), (self.nkvo, "nkvo"), (self.jinja, "jinja")):
-            if isinstance(d.get(key), bool):
-                var.set(d[key])
-        # think：新格式是字串（auto/on/off）。
-        # 舊設定檔存的是 bool（舊語意：只有 on/off，沒有 auto 概念）→ 一律忽略，回到新預設 auto
-        _th = d.get("think")
-        if isinstance(_th, str) and _th in ("auto", "on", "off"):
-            self.think.set(_th)
-        # 執行檔：只有「現在真的存在」的 runtime 才套用（換電腦／資料夾沒了也不會卡住）
-        rt = d.get("runtime")
-        if isinstance(rt, str) and rt in [n for n, _dir in RUNTIMES]:
-            self.runtime.set(rt)
-        elif isinstance(rt, str) and rt and RUNTIMES:
-            self._log(f"[設定] 上次的執行檔 {rt} 已不存在，改用 {self.runtime.get()}\n")
-        # 草稿模型（DF）：存的是路徑（"" = 自動、"-" = 不使用）；顯示字串含檔案大小易變，故不比對字串
-        dp = d.get("drafter_path")
-        if isinstance(dp, str):
-            self._select_drafter_path(dp)
-        adv = d.get("adv")
-        if isinstance(adv, dict):
-            for k, var in self.adv.items():
-                if isinstance(adv.get(k), str):
-                    var.set(adv[k])
-        # 模型：優先用完整路徑比對（顯示字串或檔案大小變了也不會跑掉），其次比對顯示字串
-        mp = d.get("model_path")
-        hit = ""
-        if isinstance(mp, str) and mp:
-            hit = next((lab for lab, p in self._model_map.items()
-                        if os.path.normcase(p) == os.path.normcase(mp)), "")
-        if not hit and isinstance(d.get("model"), str) and d["model"] in self._model_map:
-            hit = d["model"]
-        if hit:
-            self.model.set(hit)
-        # 折疊狀態（沒存過就維持預設收合）
-        if isinstance(d.get("more"), bool):
-            self.more.set(d["more"])
-            self._apply_more()
-
-    # ---------- 輸入輔助 ----------
-    # 真正處理「中文 IME 吃掉小數點」的是檔案上方的 numeric_key_handler + attach_numeric
-    # （char 為空時依 keysym／keycode 補回 . , - +，全形轉半形），不依賴任何按鈕或偵錯模式。
-
-    # ---------- 設定記憶 / 儲存 ----------
-    def _dirty_state(self):
-        """用來比對「有沒改過」的狀態；折疊狀態（more）不算參數，不列入。"""
-        d = self._collect_settings()
-        d.pop("more", None)
-        return d
-
-    def _mark_dirty(self, *_a):
-        """欄位異動 → 與基準值比對；真的不同才標記（不寫檔，要按「💾 儲存參數」）。"""
-        if getattr(self, "_loading", False) or getattr(self, "_tpl_busy", False) \
-                or getattr(self, "_rt_busy", False) or getattr(self, "_auto", False):
-            return
-        cur = self._dirty_state()
-        dirty = cur != getattr(self, "_baseline", None)
-        if dirty != getattr(self, "_dirty", False):
-            self._dirty = dirty
-            self._set_dirty_label(dirty)
-
-    def _set_dirty_label(self, dirty):
-        lbl = getattr(self, "lbl_dirty", None)
-        if lbl is None:
-            return
-        try:
-            if dirty:
-                lbl.config(text="● 有未儲存的變更", foreground="#b60")
-            else:
-                lbl.config(text="✔ 與已儲存內容相同", foreground="#666")
-        except Exception:
-            pass
-
-    def save_now(self):
-        """實際寫檔：ui-settings.json（含目前參數）；有選模板時一併存回該模板。"""
-        try:
-            cur = self._collect_settings()
-            ok = save_settings(cur)
-            if self._tpl_current_name() and not getattr(self, "_tpl_busy", False):
-                if self._tpl_store_current(quiet=True):
-                    self._tpl_status(f"已存回「{self._tpl_current_name()}」")
-            prev = getattr(self, "_last_saved", None)
-            self._last_saved = cur
-            names = {"model_path": "主模型", "drafter_path": "草稿模型(DF)", "runtime": "執行檔"}
-            changed = [names[k] for k in names if prev is not None and prev.get(k) != cur.get(k)]
-            if ok:
-                self._dirty = False
-                self._baseline = self._dirty_state()
-                self._set_dirty_label(False)
-                self._log("[設定] 已儲存 ui-settings.json：" + ("、".join(changed) if changed
-                                                          else "目前參數") + "（下次開啟自動還原）\n")
-            else:
-                self._log("[設定] ⚠ 存檔失敗（無法寫入 ui-settings.json）\n")
-            return ok
-        except Exception as e:
-            self._log(f"[設定] ⚠ 存檔異常：{e}\n")
-            return False
-
-    def _manual_save(self):
-        """「💾 儲存參數」按鈕：按下才寫檔（欄位改動不會自動存）。"""
-        if not self.save_now():
-            messagebox.showerror("儲存失敗", f"無法寫入：\n{SETTINGS_FILE}")
-
 
     # ---------- 重複檢查 ----------
     def _startup_scan(self):
@@ -3578,10 +4117,8 @@ class App:
         busy = pids_listening_on(p)
         servers = find_llama_servers()
         ours = RUNTIME_DIRS
-        if os.path.exists(SETTINGS_FILE):
-            self._log(f"[設定] 已載入 {os.path.basename(SETTINGS_FILE)}（欄位改動不會自動存，按「💾 儲存參數」才寫入）\n")
-        else:
-            self._log(f"[設定] 尚無 {os.path.basename(SETTINGS_FILE)}，目前為預設值（按「💾 儲存參數」會建立）\n")
+        self._log(f"[設定] {os.path.basename(PROFILES_FILE)}：{len(self._store['models'])} 顆模型有存設定、"
+                  f"{len(self._store['templates'])} 個參數模板（欄位改動不會自動存，按「💾 存到此模型」才寫入）\n")
         if busy:
             self._log(f"[開機掃描] 埠 {p} 已被佔用：PID {sorted(busy)}\n")
             self._log("            按「▶ 啟動」時會詢問【接管／終止並重啟／取消】\n")
@@ -3679,22 +4216,26 @@ class App:
         return True
 
     def on_close(self):
-        """關閉視窗＝自動關掉 server（防孤兒）。設定不自動存檔；有未存的變更會先問一次。"""
+        """關閉視窗＝自動關掉自己啟動的 server（防孤兒）。有未存的變更先問。"""
         global proc
-        if getattr(self, "_dirty", False):
-            try:
-                if messagebox.askyesno(
-                        "尚未儲存的變更",
-                        "參數有變更，但還沒按「💾 儲存參數」。\n要現在寫入 ui-settings.json 嗎？\n\n"
-                        "【是】存檔後關閉\n"
-                        "【否】不儲存，下次開啟回到上次儲存的內容（沒存過＝預設）"):
-                    self.save_now()
-                else:
-                    self._log("[設定] 未儲存即關閉，ui-settings.json 維持上次的內容\n")
-            except Exception:
-                pass
+        if self._dirty and self.model_path():
+            ans = messagebox.askyesnocancel(
+                "尚未儲存的變更",
+                f"「{os.path.basename(self.model_path())}」的設定有未儲存的變更。\n\n"
+                "【是】存到這顆模型後關閉\n【否】不儲存直接關閉\n【取消】不關閉")
+            if ans is None:
+                return
+            if ans and not self.save_now():
+                messagebox.showerror("儲存失敗", f"無法寫入：\n{PROFILES_FILE}\n\n視窗不關閉，變更沒有遺失。")
+                return
+        try:
+            self._remember_last_model(layout=True)
+        except Exception:
+            pass
+        self._cancel_auto_restart()
         if proc and proc.poll() is None:
             self._log("[關閉] 自動終止本 UI 啟動的 server PID %d\n" % proc.pid)
+            proc._user_stopped = True
             try:
                 proc.terminate()
                 proc.wait(timeout=6)
@@ -3715,241 +4256,6 @@ class App:
         self._closed = True
         self.root.destroy()
 
-    # ---------- 進階取樣設定視窗 ----------
-    def open_advanced(self):
-        if getattr(self, "_adv_win", None) is not None and self._adv_win.winfo_exists():
-            self._adv_win.deiconify()
-            self._adv_win.lift()
-            self._adv_win.focus_force()
-            return
-        w = tk.Toplevel(self.root)
-        self._adv_win = w
-        w.title("進階取樣設定")
-        # 實測內容只需約 897x302；原本寫死 1150x600，超過一半是空白。
-        # 改成貼合需求，並置中於主視窗（小螢幕也不會開到畫面外）。
-        _ww, _wh = 920, 380
-        w.minsize(760, 300)
-        try:
-            self.root.update_idletasks()
-            _x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - _ww) // 2)
-            _y = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - _wh) // 2)
-            _sw, _sh = w.winfo_screenwidth(), w.winfo_screenheight()
-            _x = min(max(0, _x), max(0, _sw - _ww))
-            _y = min(max(0, _y), max(0, _sh - _wh))
-            w.geometry(f"{_ww}x{_wh}+{_x}+{_y}")
-        except Exception:
-            w.geometry(f"{_ww}x{_wh}")
-        w.bind("<Escape>", lambda e: w.destroy())   # ESC 直接關閉
-        ttk.Label(w, text="留空 = 不送出該參數（改用 llama.cpp 內建預設）｜改完按主視窗「▶ 啟動」生效",
-                  foreground="#666").pack(anchor="w", padx=10, pady=(8, 2))
-
-        nb = ttk.Notebook(w)
-        # 不用 expand：讓高度貼合內容，否則最矮的分頁（基本 131px）底下會出現大片空白
-        nb.pack(fill="x", padx=10, pady=6)
-
-        def fill(tab, rows, note=None):
-            # 欄位總寬 = 標籤 + Entry + 說明；視窗 920 → 分頁可用約 880。
-            # 舊的 wraplength 700/720 會讓「說明欄」被擠出右緣而截斷（實測 llama.cpp 被切成 llama.cp）。
-            tab.columnconfigure(2, weight=1)
-            r0 = 0
-            if note:
-                ttk.Label(tab, text=note, foreground="#666", wraplength=560, justify="left").grid(
-                    row=0, column=0, columnspan=3, sticky="w", padx=6, pady=(8, 4))
-                r0 = 1
-            for i, r in enumerate(rows):
-                _flag, _key, _lab, _hint = r[0], r[1], r[2], r[3]
-                ttk.Label(tab, text=_lab).grid(row=r0 + i, column=0, sticky="w", padx=6, pady=3)
-                _ent = ttk.Entry(tab, textvariable=self.adv[_key], width=16)
-                _ent.grid(row=r0 + i, column=1, sticky="w", padx=6)
-                self._engine_reg(_key, _ent)
-                ttk.Label(tab, text=f"{_flag}    {_hint}", foreground="#666",
-                          wraplength=520, justify="left").grid(
-                    row=r0 + i, column=2, sticky="w", padx=6)
-
-        t1 = ttk.Frame(nb); nb.add(t1, text="基本")
-        fill(t1, ADV_CORE, "這 4 項一定會送出（目前 UI 的生成風格就是靠它們）。")
-        t2 = ttk.Frame(nb); nb.add(t2, text="重複懲罰")
-        fill(t2, [r for r in ADV_OPT if r[1] in ("rpen", "rlastn", "ppen", "fpen")])
-        t3 = ttk.Frame(nb); nb.add(t3, text="DRY")
-        fill(t3, [r for r in ADV_OPT if r[1].startswith("dry")],
-             "DRY 要真的生效，需同時設定 --dry-multiplier 與 --dry-sequence-breaker。")
-        t4 = ttk.Frame(nb); nb.add(t4, text="其他")
-        fill(t4, [r for r in ADV_OPT if r[1] in ("xtcp", "xtct", "typ", "dtr", "dte", "mir", "mirlr", "mirent")])
-        t5 = ttk.Frame(nb); nb.add(t5, text="投機解碼")
-        fill(t5, ADV_SPEC,
-             "只在模式選「投機解碼（草稿模型 DF）」時生效。\n"
-             "留空 = 不送出該參數，改用 llama.cpp 內建預設。\n"
-             "★ n-max 官方預設是 3，不是 4。實測在 VRAM 較小的顯卡上 2~3 常常比 4 快——\n"
-             "  草稿太長會讓額外成本吃掉收益，硬體越受限越明顯。建議自己從 1 掃到 6 找甜蜜點。")
-        _rng = len(ADV_SPEC) + 1
-        ttk.Label(t5, text="附加 n-gram（抄前文）").grid(row=_rng, column=0, sticky="w", padx=6, pady=3)
-        _cb_ng = ttk.Combobox(t5, textvariable=self.adv["sngram"], values=list(NGRAM_TYPES),
-                              state="readonly", width=14)
-        _cb_ng.grid(row=_rng, column=1, sticky="w", padx=6)
-        self._engine_reg("sngram", _cb_ng)
-        ttk.Label(t5, text="--spec-type 併入 ngram-*    輸出和前文重複時（改程式、引用原文）直接抄一段當草稿，\n"
-                           "可與 MTP／DF 同時用；空白＝不用。投機以外的模式選了也會單獨啟用。建議 ngram-mod",
-                  foreground="#666", wraplength=520, justify="left").grid(row=_rng, column=2, sticky="w", padx=6)
-        for _j, _r in enumerate(ADV_NGRAM, start=_rng + 1):
-            ttk.Label(t5, text=_r[2]).grid(row=_j, column=0, sticky="w", padx=6, pady=3)
-            _e_ng = ttk.Entry(t5, textvariable=self.adv[_r[1]], width=16)
-            _e_ng.grid(row=_j, column=1, sticky="w", padx=6)
-            self._engine_reg(_r[1], _e_ng)
-            ttk.Label(t5, text=f"{_r[0]}    {_r[3]}（附加 n-gram 選 ngram-mod 才送）", foreground="#666",
-                      wraplength=520, justify="left").grid(row=_j, column=2, sticky="w", padx=6)
-        t9 = ttk.Frame(nb); nb.add(t9, text="前文快取／模板")
-        fill(t9, ADV_CACHE, "多輪對話不用重讀前文的相關設定。留空 = 用 llama.cpp 預設。")
-        _rct = len(ADV_CACHE) + 1
-        ttk.Label(t9, text="聊天模板檔").grid(row=_rct, column=0, sticky="w", padx=6, pady=3)
-        _e_ct = ttk.Entry(t9, textvariable=self.adv["chattpl"], width=46)
-        _e_ct.grid(row=_rct, column=1, sticky="w", padx=6)
-        _bct = ttk.Frame(t9)
-        _bct.grid(row=_rct, column=2, sticky="w", padx=6)
-
-        def _pick_ct():
-            _d0 = os.path.join(LLM_MODELS, "templates")
-            f = filedialog.askopenfilename(
-                title="選擇聊天模板檔", initialdir=_d0 if os.path.isdir(_d0) else LLM_MODELS,
-                filetypes=[("Jinja 模板", "*.jinja"), ("所有檔案", "*.*")], parent=None)
-            if f:
-                self.adv["chattpl"].set(os.path.normpath(f))
-
-        _b_ct = ttk.Button(_bct, text="📂 瀏覽…", command=_pick_ct)
-        _b_ct.pack(side="left")
-        _b_ctx = ttk.Button(_bct, text="✕", width=3, command=lambda: self.adv["chattpl"].set(""))
-        _b_ctx.pack(side="left", padx=4)
-        ttk.Label(t9, text="--chat-template-file    空白＝用模型內建模板。跟著主模型記住，新模型預設空白。\n"
-                           "Gemma4 保留舊輪思考：用 tools\\gemma4_keep_thinking.py <模型.gguf> 產生，存在 LLM-MODELS\\templates\n"
-                           "（多輪不用重讀上一輪回答、工具前後思考不斷線；代價是上下文漲得比較快）",
-                  foreground="#666", justify="left", wraplength=620).grid(
-            row=_rct + 1, column=0, columnspan=3, sticky="w", padx=6, pady=(2, 6))
-        self._engine_reg("chattpl", _e_ct)
-        self._engine_reg("chattpl", _b_ct)
-        self._engine_reg("chattpl", _b_ctx)
-        t7 = ttk.Frame(nb); nb.add(t7, text="LoRA")
-        _lora_note = ("LoRA adapter（.gguf）。啟動時送 --lora <路徑>；留空 = 不送。\n"
-                      "★ 需搭配支援 LoRA 的執行檔；且 LoRA 是綁在「哪一顆基底模型」上，\n"
-                      "  基底不符會載入報錯或完全無效（llama.cpp 只對支援的路徑套用）。")
-        ttk.Label(t7, text=_lora_note, foreground="#666", wraplength=560,
-                  justify="left").grid(row=0, column=0, columnspan=3, sticky="w",
-                                       padx=6, pady=(8, 4))
-        ttk.Label(t7, text="LoRA 適配檔路徑").grid(row=1, column=0, sticky="w", padx=6, pady=3)
-        _e_lora = ttk.Entry(t7, textvariable=self.adv["lora"], width=46)
-        _e_lora.grid(row=1, column=1, sticky="w", padx=6)
-        _bf = ttk.Frame(t7)
-        _bf.grid(row=1, column=2, sticky="w", padx=6)
-
-        def _pick_lora():
-            f = filedialog.askopenfilename(
-                title="選擇 LoRA 適配檔",
-                filetypes=[("GGUF 適配檔", "*.gguf"), ("所有檔案", "*.*")],
-                parent=None)
-            if f:
-                self.adv["lora"].set(os.path.normpath(f))
-
-        _b_pick = ttk.Button(_bf, text="📂 瀏覽…", command=_pick_lora)
-        _b_pick.pack(side="left")
-        _b_clear = ttk.Button(_bf, text="✕", width=3,
-                              command=lambda: self.adv["lora"].set(""))
-        _b_clear.pack(side="left", padx=4)
-
-        # 強度（scale）：啟動後以 API 套用（繞開 --lora-scaled 在 Windows 的冒號衝突）
-        ttk.Label(t7, text="強度 scale").grid(row=2, column=0, sticky="w", padx=6, pady=3)
-        _e_ls = ttk.Combobox(t7, textvariable=self.adv["lora_scale"], width=10,
-                             values=["", "0.5", "1.0", "1.5", "2.0", "2.5", "3.0"],
-                             state="normal")
-        _e_ls.grid(row=2, column=1, sticky="w", padx=6)
-        ttk.Label(t7, text="留空＝1.0（llama.cpp 預設）。1＝官方建議；頑固題材可試 2（更高會開始崩壞）。\n"
-                          "啟動後自動以 API POST /lora-adapters 套用。",
-                  foreground="#666", justify="left", wraplength=520).grid(
-            row=2, column=2, sticky="w", padx=6)
-        self._engine_reg("lora", _b_pick)
-        self._engine_reg("lora", _b_clear)
-        self._engine_reg("lora_scale", _e_ls, Tip(_e_ls, "LoRA 強度 scale（不需重啟即可調整）。\n"
-                   "留空 = 用 llama.cpp 預設 1.0。\n"
-                   "官方建議：0＝原始模型（對照組）、1＝精確投影、2＝連頑固題材也翻、3+＝開始崩壞。\n"
-                   "★ 本 UI 用啟動後 POST /lora-adapters 套用，"
-                   "因為 --lora-scaled 的 FNAME:SCALE 在 Windows 會與『D:』衝突而報錯。"))
-        self._engine_reg("lora", _e_lora, Tip(_e_lora, "旗標：--lora FNAME\n"
-                     "LoRA 適配檔的完整路徑（.gguf）。\n"
-                     "要用不同強度時 llama.cpp 另有 --lora-scaled FNAME:SCALE（本 UI 暫不支援）。\n"
-                     "留空＝不送這個參數。"))
-
-        t8 = ttk.Frame(nb); nb.add(t8, text="自訂指令")
-        ttk.Label(t8, text=("直接附加到 llama-server 啟動指令的「最後面」。\n"
-                            "留空＝不附加。格式與你在命令列打的一樣，會用空白拆成多個參數；\n"
-                            "路徑含空白時用雙引號包起來，例如：\n"
-                            '    --lora-scaled "D:\\my loras\\x.gguf:1.5" --no-mmap\n'
-                            "投機旗標（--spec-type／-md／--model-draft）寫在這裡＝以你寫的為準，"
-                            "UI 不會再重複送自己那組判斷；\n"
-                            "例外：主模型沒有內建 MTP、又沒帶草稿檔（-md）卻寫 --spec-type draft-mtp，"
-                            "這個組合一定載入失敗，啟動前會移除並在日誌說明；\n"
-                            "有帶 -md <外掛 MTP 草稿>（如 mtp-gemma-4-12B-it.gguf）就不動它——"
-                            "外掛 MTP 頭不需要主模型內建 MTP。"),
-                  foreground="#666", wraplength=620, justify="left").grid(
-            row=0, column=0, columnspan=3, sticky="w", padx=6, pady=(8, 4))
-        ttk.Label(t8, text="自訂參數").grid(row=1, column=0, sticky="w", padx=6, pady=(3, 3))
-        _e_extra = ttk.Entry(t8, textvariable=self.adv["extra_args"], width=52)
-        _e_extra.grid(row=1, column=1, sticky="w", padx=6)
-        _bx = ttk.Frame(t8)
-        _bx.grid(row=1, column=2, sticky="w", padx=6)
-        ttk.Button(_bx, text="✕", width=3,
-                   command=lambda: self.adv["extra_args"].set("")).pack(side="left")
-        self._engine_reg("extra_args", _e_extra, Tip(_e_extra, "這裡填的內容會『原樣』接在整條指令最後。\n"
-                      "會自動用空白拆成多個參數（跟命令列一樣）；含空白的路徑請用雙引號包住。\n"
-                      "★ 這是最後手段：UI 已有的欄位優先，這裡只補 UI 沒有的旗標。\n"
-                      "★ 打錯的旗標會讓 llama-server 啟動失敗（錯誤會顯示在日誌）。\n"
-                      "可用主視窗的「預覽完整指令」先確認送出內容。"))
-
-        t6 = ttk.Frame(nb); nb.add(t6, text="載入模式")
-        fill(t6, ADV_LOAD,
-             "控制模型檔怎麼載入記憶體。留空 = 不送出，用 llama.cpp 內建預設（-lm auto / -lzm auto）。\n"
-             "★ -lm mmap 搭配 -lzm on：大型 tensor 不常駐，可明顯降低 RAM 佔用（適合大模型）。\n"
-             "  -lzm on 需要 mmap，所以 -lm 要選 mmap 或 auto。")
-
-        self._apply_engine_ui()
-
-        bf = ttk.Frame(w)
-        bf.pack(fill="x", padx=10, pady=(4, 2))
-        b_all = ttk.Button(bf, text=f"🧹 全部清空（{len(ADV_CORE+ADV_OPT+ADV_SPEC+ADV_NGRAM+ADV_CACHE+ADV_MOE+ADV_LOAD+ADV_LORA+ADV_EXTRA)+2} 項）",
-                           command=self._clear_all)
-        b_all.pack(side="left", padx=4)
-        Tip(b_all, "把全部參數（含「基本」4 項、「投機解碼」、MoE 層數、載入模式）全部清空，\n"
-                   "啟動時改用 llama.cpp 內建預設值\n（temp 0.80 / top-p 0.95 / top-k 40 / min-p 0.05…）")
-        b_opt = ttk.Button(bf, text="只清可選 17 項", command=self._clear_optional)
-        b_opt.pack(side="left", padx=4)
-        Tip(b_opt, "只清可選的 17 項，保留「基本」4 項與「投機解碼」4 項\n（temp / top-p / top-k / min-p 與 spec-draft 參數）")
-        ttk.Button(bf, text="預覽完整指令", command=self._preview_cmd).pack(side="left", padx=4)
-        ttk.Button(bf, text="💾 立即儲存設定", command=self._manual_save).pack(side="left", padx=4)
-        ttk.Button(bf, text="關閉", command=w.destroy).pack(side="right", padx=4)
-        # 第二列：冷門功能，避免窄視窗時把主要按鈕擠掉
-        bf2 = ttk.Frame(w)
-        bf2.pack(fill="x", padx=10, pady=(0, 8))
-        ttk.Label(bf2, text="（欄位改動不會自動存檔，按「💾 儲存參數」才寫入）", foreground="#666").pack(side="left", padx=4)
-        ttk.Label(bf2, text="ESC 可關閉本視窗", foreground="#666").pack(side="right", padx=6)
-        bind_numeric_tree(w)
-
-        # 依「目前分頁」的實際內容調整高度：ttk.Notebook 預設永遠取「最高分頁」的高度，
-        # 所以矮分頁底下會固定空一大塊（實測最多 128px）。這裡直接改 Notebook 高度來貼合。
-        # 寬度同理：取「最寬分頁」的需求寬 + 邊距，避免右側出現大片空白。
-        w.update_idletasks()
-        _need_w = max(w.nametowidget(t).winfo_reqwidth() for t in nb.tabs())
-        _win_w = max(700, min(_need_w + 70, w.winfo_screenwidth() - 100))
-
-        def _fit_tab(_e=None):
-            try:
-                w.update_idletasks()
-                _tab = nb.nametowidget(nb.select())
-                nb.configure(height=_tab.winfo_reqheight())
-                w.update_idletasks()
-                _h = max(260, min(w.winfo_reqheight() + 12, w.winfo_screenheight() - 120))
-                _x, _y = w.winfo_x(), w.winfo_y()
-                w.geometry(f"{_win_w}x{_h}+{_x}+{_y}")
-            except Exception:
-                pass
-        nb.bind("<<NotebookTabChanged>>", _fit_tab)
-        w.after(120, _fit_tab)
-
     def _clear_all(self):
         """清空全部參數（含「基本」「投機解碼」「MoE」「載入模式」）→ 啟動時用 llama.cpp 內建預設。"""
         _all = ADV_CORE + ADV_OPT + ADV_SPEC + ADV_NGRAM + ADV_CACHE + ADV_MOE + ADV_LOAD + ADV_LORA + ADV_EXTRA
@@ -3960,7 +4266,7 @@ class App:
                 "「投機解碼」、MoE 放 CPU 層數、載入模式、LoRA、自訂指令）清成空白，\n"
                 "啟動時改用 llama.cpp 內建預設：\n"
                 "    temp 0.80 / top-p 0.95 / top-k 40 / min-p 0.05 / n-max 3 …\n\n"
-                "（清空只改畫面，按「💾 儲存參數」才會寫進設定檔）\n\n要繼續嗎？"):
+                "（清空只改畫面，按「💾 存到此模型」才會存）\n\n要繼續嗎？"):
             return
         n = 0
         for r in _all:
@@ -3972,20 +4278,16 @@ class App:
                 self.adv[_extra].set("")
                 n += 1
         self._lora_applied = None        # 清空後允許重新套用
-        messagebox.showinfo("已清空", f"已清空 {n} 項參數。\n"
-                                      "可按「預覽完整指令」確認實際送出的參數。")
+        self._log(f"[參數] 已清空 {n} 項參數（可按「預覽完整指令」確認實際送出的內容）\n")
 
     def _clear_optional(self):
-        """只清可選的 17 項，保留「基本」4 項。"""
+        """只清可選取樣參數，保留基本取樣 4 項。"""
         k = 0
         for r in ADV_OPT:
             if self.adv[r[1]].get():
                 self.adv[r[1]].set("")
                 k += 1
-        messagebox.showinfo("已清空可選項",
-                            f"清掉 {k} 項可選參數。\n"
-                            "「基本」4 項（temp / top-p / top-k / min-p）保留不動，\n"
-                            "它們一定會送出。要一起清請用「🧹 全部清空」。")
+        self._log(f"[參數] 清掉 {k} 項可選取樣參數（重複懲罰／DRY／其他取樣）；基本取樣 4 項保留\n")
 
     def _preview_cmd(self):
         try:
@@ -3993,13 +4295,49 @@ class App:
         except Exception as e:
             messagebox.showerror("設定錯誤", str(e))
             return
-        messagebox.showinfo("完整啟動指令", " ".join(cmd))
+        env = ""
+        if not self.is_exl3() and self.adv["hip_nograph"].get() == "1":
+            env = "環境變數：GGML_CUDA_DISABLE_GRAPHS=1\n\n"
+        messagebox.showinfo("完整啟動指令", env + " ".join(cmd))
 
     def refresh_status(self):
         pass
 
 
+def enable_dpi_awareness():
+    """宣告支援高 DPI（系統層級）：字跟線條清楚，不被 Windows 放大糊掉。要在建立 Tk 之前呼叫。"""
+    if os.name != "nt":
+        return
+    import ctypes
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+def relocate_settings():
+    """舊版放在根目錄的 models.json／profiles.json 搬到 settings/（新位置已有檔案就不動）。回傳搬了哪些。"""
+    moved = []
+    for new in (REGISTRY, PROFILES_FILE):
+        old = os.path.join(BASE, os.path.basename(new))
+        if os.path.normcase(os.path.abspath(old)) == os.path.normcase(os.path.abspath(new)):
+            continue
+        if os.path.isfile(old) and not os.path.exists(new):
+            try:
+                os.makedirs(os.path.dirname(new), exist_ok=True)
+                os.replace(old, new)
+                moved.append(os.path.basename(new))
+            except OSError:
+                pass
+    return moved
+
+
 if __name__ == "__main__":
+    relocate_settings()
+    enable_dpi_awareness()
     root = tk.Tk()
     App(root)
     root.mainloop()

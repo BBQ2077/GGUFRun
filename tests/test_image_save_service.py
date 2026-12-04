@@ -3,6 +3,8 @@ import json
 import pathlib
 import tempfile
 import unittest
+import sys
+sys.path.insert(0, str(__import__('pathlib').Path(__file__).resolve().parents[1] / 'lib'))
 import urllib.error
 import urllib.request
 

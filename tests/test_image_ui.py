@@ -1380,7 +1380,7 @@ class TurboHiresAndFilenameTests(unittest.TestCase):
     def test_turbo_runs_are_tagged_in_the_saved_filename(self):
         html = (ROOT / 'assets/image-web.html').read_text(encoding='utf-8')
         self.assertIn("turbo:body.turbo||'',", html)
-        service = (ROOT / 'image_save_service.py').read_text(encoding='utf-8')
+        service = (ROOT / 'lib' / 'image_save_service.py').read_text(encoding='utf-8')
         self.assertIn("TURBO_TAGS = {'': '', 'qwen-turbo': '-qwenturbo', 'moss-4step': '-moss4', 'moss-8step': '-moss8'}", service)
 
     def test_moss_8step_schedule_sends_its_own_dataspace_and_lora(self):

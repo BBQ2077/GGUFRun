@@ -19,44 +19,156 @@ GGUFRun 使用 Python 標準庫的 Tkinter 管理 [llama.cpp](https://github.com
 
 其他 [GGUF 模型](https://huggingface.co/models?search=GGUF)也能用，但要先核對模型架構、runtime 版本及授權。草稿模型、LLM LoRA、視覺 mmproj 均非純文字聊天必備。雙擊 `start-ui.bat`（或 `py -3 gguf-ui.py`）選主模型和 runtime 啟動；預設網址是 `http://127.0.0.1:18435/`。命令列 `start-gguf.bat Spark-X2.5-4B-Q4_K_M.gguf dryrun` 可先預覽指令，去掉 `dryrun` 才會啟動；此批次檔**只使用 `llama-official/`**，Bonsai 請用 GUI 選專用 runtime。
 
-**3. 載入後自動釋放 RAM**：mmap 載入時，放上 GPU 的權重會先從模型檔讀進 RAM 再複製到顯存，Windows 版 llama.cpp 之後不放掉這些頁面，顯存和 RAM 各留一份。GUI 在 server 第一次回報 RUNNING 時，對自己啟動的 llama-server 呼叫一次 `EmptyWorkingSet`（`ram_release.py`），日誌顯示 `[RAM] 模型已載入：釋放已上顯存的模型檔頁面，working set X → Y GiB`；CPU 層（如 `--n-cpu-moe` 的專家）用到時自動從檔案快取讀回。實測 RX 9070 + 32 GB RAM 跑一個 68 GB 的 MoE GGUF（自動放置、`-c 32768`）：載入後的 14.4 GiB 已上顯存權重不再佔 RAM，跑完兩個請求後可用 RAM 由 0.3 GB 變成 7.4 GB，生成速度相同。`--no-mmap`、`--mlock`、載入模式 `mlock`／`mmap+mlock`／`none`／`dio` 不做釋放；外部接管的 server 與 EXL3 不處理。不需要時刪除 `ram_release.py` 即可。
+**3. 載入後自動釋放 RAM**：mmap 載入時，放上 GPU 的權重會先從模型檔讀進 RAM 再複製到顯存，Windows 版 llama.cpp 之後不放掉這些頁面，顯存和 RAM 各留一份。GUI 在 server 第一次回報 RUNNING 時，對自己啟動的 llama-server 呼叫一次 `EmptyWorkingSet`（`lib/ram_release.py`），日誌顯示 `[RAM] 模型已載入：釋放已上顯存的模型檔頁面，working set X → Y GiB`；CPU 層（如 `--n-cpu-moe` 的專家）用到時自動從檔案快取讀回。實測 RX 9070 + 32 GB RAM 跑一個 68 GB 的 MoE GGUF（自動放置、`-c 32768`）：載入後的 14.4 GiB 已上顯存權重不再佔 RAM，跑完兩個請求後可用 RAM 由 0.3 GB 變成 7.4 GB，生成速度相同。`--no-mmap`、`--mlock`、載入模式 `mlock`／`mmap+mlock`／`none`／`dio` 不做釋放；外部接管的 server 與 EXL3 不處理。不需要時刪除 `lib/ram_release.py` 即可。
 
-**4. MoE 專家放 RAM 的加速設定**（進階參數「MoE」「投機解碼」分頁，需 llama.cpp b12224 或更新）：
+## LLM 控制台：畫面、每模型設定、參數模板
 
-| 欄位 | 送出 | 作用 |
-| --- | --- | --- |
-| MoE 放 CPU 層數 | `--n-cpu-moe N`／填 `all` 送 `--cpu-moe` | 專家權重放 RAM；注意力等共用權重仍在顯卡。 |
-| MoE 顯卡快取 | `--moe-cache-mib N` | 在顯卡留一塊空間放常用專家的副本，沒命中才經 PCIe 搬上來，擠掉最久沒用的；必須搭配上一欄。 |
-| 預填批次 | `--ubatch-size N`（超過 2048 自動加 `-b`） | 每批都要把專家搬上顯卡一次，批次越大長文預填越快；代價是運算暫存變大、要讓出快取。留空＝512。 |
-| 附加 n-gram（抄前文） | 併入 `--spec-type`，如 `draft-mtp,ngram-mod` | 輸出照抄前文時（改程式、引用原文）一次接受一大段，可與 MTP／DF 草稿同時用。 |
-| ngram-mod 比對長度／最短／最長 | `--spec-ngram-mod-n-match`／`-n-min`／`-n-max` | 附加 n-gram 選 `ngram-mod` 才送。比對長度＝最近幾個 token 要和前文一樣才開始抄；固定句型只有開頭相同時，調高可減少抄錯的長草稿。 |
+### 畫面配置
 
-**5. 多輪對話不重讀前文**（進階參數「前文快取／模板」分頁）：
+![LLM 控制台](assets/llm-console.png)
 
-| 欄位 | 送出 | 作用 |
-| --- | --- | --- |
-| 前文快取上限 MiB | `--cache-ram N` | 切換對話時把 KV 暫存在 RAM，回來不用重讀；預設 8192，RAM 吃緊可設 4096。 |
-| 存檔點數量／最小間隔 | `--ctx-checkpoints N`／`-cms N` | SWA 模型（Gemma）退回舊位置靠存檔點；間隔 2048 時編輯、重來舊訊息要重讀的較少。 |
-| 聊天模板檔 | `--chat-template-file` | Gemma 4 內建模板會拿掉舊輪思考，前文每輪都跟上一輪不同而要重讀；`tools/gemma4_keep_thinking.py <模型.gguf>` 從模型取出內建模板、改成保留思考，存到 `LLM-MODELS/templates/`。代價是上下文漲得比較快。選了模板檔只記在當下的主模型，換到沒選過的模型時自動空白（用模型內建模板），也不會隨參數模板帶到別的模型。 |
+- **上半部**（整塊一起捲動）：
+  - **模型卡**：主模型（➕ 添加／⟳ 重掃／🗑 刪除）、草稿 DF（➕ 添加／🗑 刪除）、執行檔與模式（Normal／投機解碼）；下面一行顯示模型大小、草稿配對結果、HIP Graph、視覺塔狀態。
+  - **參數模板列**：模板下拉、與模板的差異、「💾 存回模板」「＋ 另存新模板」、🗑。
+  - **儲存列**：「💾 存到此模型」「↺ 還原」、儲存狀態。
+  - **常用設定**：Context、同時生成數、`-ngl`／`-ngld`、KV 型別 K／V、Flash-Attn／KV 放系統 RAM／Jinja、思考模式／強度／預算、視覺、埠。最下面「⚙ 進階設定…」按鈕旁列出進階設定目前有填的項目。
+- **分隔線**：上下拖曳，日誌可以拉到幾乎整個視窗。視窗大小、位置、分隔線位置在關閉時記住，下次開啟還原。
+- **啟動列**（固定在日誌上緣，永遠看得到）：▶ 啟動、■ 停止、🌐 開網頁（跟著「埠」欄位）、狀態；執行中右側顯示即時速度。
+- **日誌**：見「LLM 日誌」。
+- 每個參數只顯示一行短說明；滑鼠停在欄位或說明上 0.5 秒會顯示完整說明。欄位留空＝不送出該參數，改用 llama.cpp 內建預設。
+- 滾輪平滑捲動，觸控板小幅滑動也會細緻移動。程式宣告高 DPI，150% 等縮放下文字清晰不模糊。
 
-實測 RX 9070 16 GB＋DDR4 2666，Gemma4-26B-A4B Q4_K_M＋MTP 草稿（一次 2 個）、10 萬 context、KV q4_0、`--cpu-moe --moe-cache-mib 8500 --ubatch-size 1024`：3 萬 token 長文預填約 640 tok/s、生成約 39 tok/s；短對話約 48 tok/s。改函式後完整輸出的工作，MTP 61 tok/s → 加 `ngram-mod` 85 tok/s。預填批次 1024→2048 預填約快 5 成，但這張卡上生成會掉，快取越大生成越快；長文的 llama-server 日誌會整理成預填進度、速度與草稿接受率。完整測試數據與分析：[amd-rx9070-gemma4-26b-bench](https://github.com/BBQ2077/amd-rx9070-gemma4-26b-bench)。
+**⚙ 進階設定視窗**（另開一個視窗，可以和主視窗並排；關掉只是隱藏，設定不會消失）：
+
+| 分頁 | 內容 |
+|---|---|
+| 取樣 | temp／top-p／top-k／min-p、重複懲罰、DRY、XTC／typical／dynatemp／mirostat |
+| 投機解碼 | 草稿長度上下限、切分機率、最低機率、附加 n-gram（`ngram-mod` 比對長度與最短草稿） |
+| 記憶體與載入 | `-ncmoe`、MoE 顯卡快取、`-ub`、`-ncffn`、載入模式（`-lm`）、延遲讀取（`-lzm`）、前文快取（`--cache-ram`）、存檔點 |
+| 聊天模板／LoRA | 聊天模板檔、LoRA 與強度 |
+| 穩定性／自訂 | 停用 HIP Graph、崩潰後自動重啟、自訂參數、預覽完整指令、參數全部清空 |
+| EXL3 | EXL3 runtime、DRAM／CPU 放置、加速／快取／草稿（只在主模型是 EXL3 資料夾時出現） |
+
+![進階設定](assets/llm-console-advanced.png)
+
+進階設定跟常用設定一樣屬於「這顆模型的設定」，視窗底部也有「💾 存到此模型」「↺ 還原」和儲存狀態，兩邊同步。
+
+### 每顆模型一份設定
+
+- **選主模型＝載入這顆模型存過的設定**：執行檔、草稿、模式、常用與進階設定、聊天模板檔、LoRA、穩定性開關都在內，也會選回這顆模型上次用的參數模板。還沒存過的模型使用程式預設值，日誌會提示。
+- **欄位改動不會自動存**。儲存列即時顯示狀態：
+  - `● 有未儲存的變更`：按「💾 存到此模型」才會寫入。
+  - `✔ 與這顆模型存的設定相同`
+  - `○ 這顆模型還沒存過設定`
+- 「💾 存到此模型」寫入 `settings/profiles.json`，日誌列出這次更新了哪些項目；「↺ 還原」回到這顆模型上次存的內容。
+- 有未存的變更時切換模型或關閉視窗會詢問：**是**＝先存再切換／關閉；**否**＝捨棄；**取消**＝留在原本的模型、不關閉。
+- 「埠」所有模型共用。下次開啟 UI 會回到上次使用的模型。
+
+### 參數模板
+
+模板和模型是兩回事：**模型設定**記這顆模型平常怎麼跑，**模板**是一組可以重複使用的參數。同一顆模型可以在幾個模板之間切換（例如寫程式一套、聊天一套），同一個模板也可以給好幾顆模型用。所以有兩種儲存：
+
+| 按鈕 | 存什麼 | 存到哪 |
+|---|---|---|
+| 💾 存到此模型 | 這顆模型的全部設定（執行檔、草稿、常用與進階參數、聊天模板檔、LoRA、穩定性開關），連同目前選的模板名稱 | `settings/profiles.json` 的這顆模型 |
+| 💾 存回模板 | 只有參數，把模板改成畫面上的值 | `settings/profiles.json` 的這個模板 |
+
+- 模板**只含參數**：Context、`-ngl`、KV、Flash-Attn、思考、取樣、投機解碼、MoE、載入模式、前文快取、自訂參數等。**不含**主模型、草稿、執行檔、聊天模板檔、LoRA、EXL3 runtime、穩定性開關。
+- **下拉選模板＝立刻把模板參數填進來**（模型、草稿、執行檔不變）。選「**（不使用模板）**」參數不動，只是不再對應任何模板。兩者都算未儲存，按「💾 存到此模型」才記住，不要就按 ↺ 還原。
+- 模型沒選過模板就是「（不使用模板）」，程式不會自動幫它配模板。
+- 模板旁即時顯示 `✔ 跟模板相同` 或 `● 跟模板不同 N 項`；滑鼠停在上面列出每一項「模板 X｜畫面 Y」。
+- 「**💾 存回模板**」（跟模板不同時才能按）：先列出「模板原本 → 改成」讓你確認，例如 `MoE 放 CPU 層數：22 → 25`。已經存過的各模型設定不會跟著變。
+- 改了參數、還沒存回模板就切到別的模板時會詢問：**是**＝先存回原模板再切換；**否**＝不存回，直接切換；**取消**＝留在原模板，修改保留。
+- 「**＋ 另存新模板**」把目前的參數存成新的具名模板（同名會詢問是否覆蓋）；🗑 刪除選的模板，不影響各模型已存的設定，原本用它的模型變成「（不使用模板）」。
+
+### 添加與刪除模型
+
+- **➕ 添加**：主模型列加主模型、草稿列加草稿模型（任何位置的 `.gguf`）。檔案不在 `LLM-MODELS/` 時會問要複製一份進來，或只記錄原路徑（記在 `settings/models.json`）。
+- **清單自動更新**：打開主模型或草稿下拉時會重新掃描；檔案已刪除或移走的項目自動移出清單（日誌寫一行），不用手動處理。⟳ 重掃同時更新主模型與草稿。
+- **🗑 刪除**：主模型列刪主模型、草稿列刪草稿，各刪各的：
+
+| 項目 | 刪除方式 |
+|---|---|
+| 檔案已經不在 | 直接從清單移除 |
+| 手動添加、檔案在別的資料夾 | 【是】移出清單並丟進資源回收桶／【否】只移出清單、檔案保留 |
+| 在 `LLM-MODELS/`、`LLM-MODELS-EXL3/` 裡（自動掃描到的） | 丟進資源回收桶（可還原）；分卷 GGUF（`-00001-of-0000N`）全部分卷一起 |
+
+- 刪主模型時，這顆模型存的設定一併刪除。草稿被刪後，用到它的模型載入時改成「自動配對」並標成未儲存，按 💾 把修正存回。
+- 檔案正被 server 使用時無法刪除，會列出沒刪掉的檔案；先 ■ 停止再刪。
+
+### 設定檔 `settings/profiles.json`
+
+```json
+{
+  "version": 2,
+  "last_model": "D:\\GGUFRun\\LLM-MODELS\\模型.gguf",
+  "global": {"port": "18435"},
+  "models": {
+    "d:\\ggufrun\\llm-models\\模型.gguf": {
+      "path": "D:\\GGUFRun\\LLM-MODELS\\模型.gguf",
+      "mode": "dspark", "ctx": "84000", "runtime": "llama-…/", "drafter_path": "-",
+      "adv": {"temp": "1", "ncmoe": "25", "hip_nograph": "1", "…": "…"}
+    }
+  },
+  "templates": {"名稱": {"ctx": "…", "adv": {"…": "…"}}}
+}
+```
+
+- 模型以完整路徑（不分大小寫）為索引；`drafter_path` 的 `-` 代表不用外掛 DF（使用主模型內建 MTP），空白代表自動配對。
+- 寫檔採原子寫入（先寫暫存檔再取代），寫到一半斷電也不會留下半份檔案；檔案被防毒或同步軟體暫時鎖住時自動重試，存完再讀回比對。寫入失敗會跳出錯誤：換模型時留在原本的模型、關視窗時不關閉，畫面上的變更不會遺失。檔案讀不出來時改名為 `settings/profiles.json.bad-時間` 保留，UI 以預設值開啟。
+- 第一次開啟時若只有 `presets.json`／`ui-settings.json`，會自動轉成 `settings/profiles.json`，原檔移到 `tools/backups/settings-v1-時間/`：每顆模型的設定依序取「綁定到它的模板」→「記錄主模型是它的模板」→「ui-settings.json」；執行檔若已不存在改用 `runtime_of` 記的那套；原本的模板全部轉成參數模板。
+- `settings/models.json` 只記手動添加的模型與草稿，跟參數無關。
+- 舊版放在根目錄的 `profiles.json`、`models.json`、`image-settings.json`、`image-presets.json`，開啟 UI 時自動搬進 `settings/`。
+
+## LLM 日誌
+
+- **畫面**：整理後的重點，最多保留 3000 行（超過從最舊的刪）。每一行開頭是時間（`18:31:05`）。預填與生成進度每約 2～3 秒往下加一行，完整保留過程。勾「顯示原始輸出」改看 llama-server 的全部原始行；「清除畫面」只清畫面。
+- **檔案**：每次啟動一份 `logs/llama-日期-時間.log`（EXL3 為 `exl3-…`），內容完整保留，包含 `-lv 4` 的 `sched_graph_realloc` 等除錯行，出錯時可以追原因；每一行開頭有日期時間（`12-04 18:31:05.123`），換行統一成一行一筆，不會多出空白行。「📂 完整 log」開啟目前這份。
+- **載入摘要**：模型載入完成時列出每顆模型的權重、KV、計算緩衝放在顯卡還是 RAM，最後是顯卡合計和剩餘顯存。
+  - 主模型的 KV 型別來自 `-ctk`／`-ctv`。用主模型內建 MTP 或外掛草稿時，草稿另列一行，它的 KV 型別由 `-ctkd`／`-ctvd` 決定（沒填時是 f16），所以常見主模型 `q4_0/q4_0`、草稿 `f16/f16` 同時出現。
+  - `ROCm_Host`、`CUDA_Host` 等 `*_Host` 緩衝是系統 RAM（顯卡可直接存取的鎖定記憶體），算在 RAM，不算顯存。`CPU_Mapped` 是模型檔的 mmap 映射，另列「檔案映射」，系統需要時可回收。
+- **自動清理（實際刪檔）**：開 UI 時、每次啟動 server 時、之後每小時清理一次 `logs/`，保留最近 **15 份**、只留 **14 天**內、合計不超過 **50MB**，三個條件任一超過就從最舊的刪。正在寫的那份不刪。只處理上述兩種檔名，`logs/` 裡其他檔案不動。單一份超過 50MB 時停止寫檔，畫面照常顯示。
+
+## LLM 崩潰與穩定性
+
+server 不是按「■ 停止」而結束時，日誌會寫出：結束碼的意思、崩在哪個 DLL 的哪個函式、建議做法，以及最後 12 行原始輸出。
+
+| 結束碼 | 意思 |
+|---|---|
+| `0xC0000005`（3221225477） | 記憶體存取違規 |
+| `0xC0000409` | 內部檢查失敗後自行中止（`GGML_ASSERT`／abort） |
+| `0xC00000FD` | 堆疊溢位 |
+| `0xC0000374` | 記憶體堆積損毀 |
+| `0xC000001D` | CPU 不支援執行檔用到的指令 |
+| `0xC0000135`／`0xC0000139` | 缺 DLL／DLL 版本不符 |
+| `1` | 載入或參數錯誤後自行結束（不算崩潰） |
+
+**HIP Graph 崩潰（AMD ROCm／HIP 版）**：堆疊是 `amdhip64_*.dll` 的 `hipGraphLaunch()` → `ggml-hip.dll` → `ggml_backend_sched_graph_compute_async`，結束碼 `0xC0000005`。這是 HIP Graph 在 Windows／RDNA4 上的已知問題（llama.cpp [#24961](https://github.com/ggml-org/llama.cpp/issues/24961)、[#21967](https://github.com/ggml-org/llama.cpp/issues/21967)、[#23579](https://github.com/ggml-org/llama.cpp/issues/23579)），屬偶發，同一組設定重跑多半正常，與模型檔和取樣參數無關。
+
+- **停用 HIP Graph（防崩潰）**：「⚙ 進階設定 → 穩定性／自訂」勾選，啟動時加環境變數 `GGML_CUDA_DISABLE_GRAPHS=1`，日誌會寫一行確認，「預覽完整指令」也會列出。代價是生成速度約慢幾 %。跟著每顆模型的設定一起存，預設不勾。
+- **崩潰後自動重啟**：只在 Windows 例外結束（`0xC…`）時觸發，5 秒後用同一組設定重新啟動；10 分鐘內最多 3 次。等待中按「■ 停止」可取消；結束碼 `1` 這類設定錯誤不會重啟。
+
+## 常見問題
+
+**思考寫了 7 萬字，上下文卻只多 3 萬多？** 上下文以 token 計，不是字數。中文與程式碼混合時 1 個 token 平均約 2 字以上，71,287 字約等於 32,000 tokens，內容沒有遺失。log 的 `eval time = … / N tokens` 是這次實際生成的 token 數，下一輪請求的 `n_tokens`／prompt 會包含這些內容。
+
+**回應在某個長度突然中斷？** 看 log 那個 task 的 `eval … / N tokens`：N 剛好等於用戶端請求的 `max_tokens`（例如 32000）就是撞到用戶端上限，llama-server 依請求停止生成。GGUFRun 不送 `-n`，這個上限要在呼叫 API 的程式那端調整。
 
 ## EXL3 模式（選配，AMD RX 9070 系列）
 
-GGUFRun 也能啟動 [ExLlamaV3](https://github.com/turboderp-org/exllamav3) 的 EXL3 量化模型。執行環境另外發布在 **[BBQ2077/exl3-1.6.7-windows-gfx1201-inkling](https://github.com/BBQ2077/exl3-1.6.7-windows-gfx1201-inkling)**（ExLlamaV3 1.6.7，含 Inkling 2 Mini；1.6.2 舊版在 [BBQ2077/exl3-windows-gfx1201](https://github.com/BBQ2077/exl3-windows-gfx1201)）：原生 Windows、免安裝，內附 Python／PyTorch ROCm 10.1 與預編譯核心，**只支援 gfx1201（RX 9070 XT／9070／9070 GRE、Radeon AI PRO R9700）**。不用 EXL3 就不必下載，一般 GGUF 不受影響。
+GGUFRun 也能啟動 [ExLlamaV3](https://github.com/turboderp-org/exllamav3) 的 EXL3 量化模型。執行環境另外發布在 **[BBQ2077/exl3-windows-gfx1201](https://github.com/BBQ2077/exl3-windows-gfx1201)**：原生 Windows、免安裝，內附 Python／PyTorch ROCm 10.1 與預編譯核心，**只支援 gfx1201（RX 9070 XT／9070／9070 GRE、Radeon AI PRO R9700）**。不用 EXL3 就不必下載，一般 GGUF 不受影響。
 
-1. 從該倉庫的 Releases 下載 A 包（Python 環境）與 B 包（程式），都解壓到 `RUNTIMES/exl3-gfx1201-inkling/`。
+1. 從該倉庫的 Releases 下載 A 包（Python 環境）與 B 包（程式），都解壓到 `RUNTIMES/exl3-gfx1201-b/`（舊的 `exl3-gfx1201/` 仍可用，介面會優先選 `-b`）。A 包用 `v2026.10.16`，B 包抓最新。
 2. EXL3 模型放 `LLM-MODELS-EXL3/<模型資料夾>/`，一個模型一個資料夾。例如 [turboderp/Qwen3.8-27B-exl3](https://huggingface.co/turboderp/Qwen3.8-27B-exl3) 的 `SC_3.00bpw_H4_V4` 分支（12.1 GiB，16 GB 顯卡適用），搭配 DFlash2 草稿 [parth-thakre/Qwen3.8-27B-DFlash2-EXL3-3.0bpw](https://huggingface.co/parth-thakre/Qwen3.8-27B-DFlash2-EXL3-3.0bpw) 做投機解碼。
-   Inkling 2 Mini：[turboderp/Inkling-2-Mini-exl3](https://huggingface.co/turboderp/Inkling-2-Mini-exl3) 的 `sc_3.10bpw` 分支，草稿 [incoai/Inkling-2-Mini-DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) 放 `LLM-MODELS-EXL3/Inkling-2-Mini-DFlash2-bf16/`（BF16 原檔即可，草稿清單會列出並自動配對）。
-3. 主模型下拉選 `[EXL3] …` 即改用 EXL3 啟動；「更多設定」的 **視覺（看圖，EXL3）** 可選 `off`／`gpu`／`ram`，`ram` 把視覺塔放系統 RAM，幾乎不佔顯存。
+3. 主模型下拉選 `[EXL3] …` 即改用 EXL3 啟動；「常用設定」的 **視覺（看圖）** 可選 `off`／`gpu`／`ram`，`ram` 把視覺塔放系統 RAM，幾乎不佔顯存。
 
-`RUNTIMES/` 下可以同時放多套 EXL3 環境：介面會優先用 `exl3-gfx1201-inkling`，沒有時用第一套。
-「EXL3 進階」區可調的項目會依該套 `server.py` 實際支援的參數自動顯示；舊版沒有的開關會自動略過，不會讓 server 啟動失敗。
+`RUNTIMES/` 下可以同時放多套 EXL3 環境：介面會優先用 `exl3-gfx1201-b`（新版），沒有時才退回 `exl3-gfx1201`。
+「⚙ 進階設定 → EXL3」可調的項目會依該套 `server.py` 實際支援的參數自動顯示；舊版沒有的開關會自動略過，不會讓 server 啟動失敗。
 
 **同時生成多路**：新版 runtime 的 `--parallel` 讓多個對話同時生成（1～8 路，預設 2），每一路有自己的串流與取消。
 每路 Context 分開設定；路數 × 每路 Context 就是總 KV 容量，顯存不夠時先降每路 Context 或路數。
 
-**加速與快取**（EXL3 進階，皆為選配）：
+**加速與快取**（「⚙ 進階設定 → EXL3」，皆為選配）：
 
 | 項目 | 作用 |
 |---|---|
@@ -69,7 +181,7 @@ GGUFRun 也能啟動 [ExLlamaV3](https://github.com/turboderp-org/exllamav3) 的
 | 純 n-gram 草稿 `-ngram` | 沒載草稿模型時，從前文找相同片段當草稿。 |
 | 實驗項 `#490`／`#517` | 草稿查表放 RAM、量化 KV 分段搬運；預設關閉，效果依顯卡而異。 |
 
-RX 9070 16 GB 實測：Inkling 2 Mini sc_3.10bpw＋DFlash2（草稿 5、32K Q4 KV）寫程式約 95 tok/s、文章約 68 tok/s；Qwen3.8-27B 3.0bpw＋DFlash2，單路寫程式碼約 104～122 tok/s；2.20bpw 模型 8 路同時生成
+RX 9070 16 GB 實測：Qwen3.8-27B 3.0bpw＋DFlash2，單路寫程式碼約 104～122 tok/s；2.20bpw 模型 8 路同時生成
 （每路 8192 context、各 600 tokens）合計約 206～246 tok/s，開草稿深度 3 時最高。下載指令、顯存與常見問題見執行環境倉庫的 README。
 
 ## Image 模式：下載什麼、放哪裡
@@ -87,14 +199,21 @@ RX 9070 16 GB 實測：Inkling 2 Mini sc_3.10bpw＋DFlash2（草稿 5、32K Q4 K
 
 文字編碼器來源的實際檔名是 `Qwen3VL`（不是有連字號的 `Qwen3-VL`）；選擇其他檔名或放置目錄時，在 Image 控制窗改選**實際檔案路徑**，不要把不同權重只改名當作同一模型。生圖使用的 Qwen3VL 編碼器放在 `IMAGE-MODELS/qwen-image/`，不是 LLM 模式的 `LLM-MODELS/`。參數組合參考 [Unsloth 模型卡](https://huggingface.co/unsloth/Qwen-Image-2.1-GGUF)及 [stable-diffusion.cpp 文件](https://github.com/leejet/stable-diffusion.cpp/blob/master/docs/qwen_image_2.1.md)。換用其他生圖模型時依其說明選擇 checkpoint／CLIP-L／CLIP-G／T5XXL 等欄位，無需的欄位留白。
 
-**3. 啟動**：在主視窗按「Image 模式」，或執行 `py -3 image-ui.py`；核對 runtime 與各模型欄位、啟動 Image Server（預設 `127.0.0.1:18436`），**從 Image 控制窗的按鈕**打開繁中生圖頁面，讓自動存圖服務連接上。填提示詞、加入佇列並按「開始／繼續」，PNG 自動儲存在 `image-output/`。佇列依賴該瀏覽器頁面保持開啟，關頁不會在背景繼續生成。
+**3. 啟動**：執行 `py -3 image-ui.py`；核對 runtime 與各模型欄位、啟動 Image Server（預設 `127.0.0.1:18436`），**從 Image 控制窗的按鈕**打開繁中生圖頁面，讓自動存圖服務連接上。填提示詞、加入佇列並按「開始／繼續」，PNG 自動儲存在 `image-output/`。佇列依賴該瀏覽器頁面保持開啟，關頁不會在背景繼續生成。
 
 下載後大致如下（目錄可自行建立，軟體不會自動下載）：
 
 ```text
 GGUFRun/
-  start-ui.bat               gguf-ui.py          image-ui.py
-  image_save_service.py      assets/image-web.html
+  start-ui.bat  start-gguf.bat  gguf-ui.py  image-ui.py
+  lib/                       UI 用到的輔助模組（llm_logview、llm_rocm、llm_exl3、ram_release、image_save_service）
+  settings/                  使用者設定（第一次按儲存後產生）
+    profiles.json            LLM 每模型設定與參數模板
+    models.json              手動添加的 LLM 模型與草稿
+    image-settings.json  image-presets.json   Image 控制窗設定與模板
+  assets/                    image-web.html、README 截圖
+  tests/  tools/             測試、轉換與建置工具
+  logs/                      LLM server 完整原始輸出（自動清理）
   RUNTIMES/
     llama-official/           llama-server.exe + 同包 DLL（一般 LLM）
     llama-bonsai/            相容 fork 的 llama-server.exe + 同包 DLL（Bonsai 選配）
@@ -109,13 +228,13 @@ GGUFRun/
   image-output/              圖片與 Image Server 日誌（執行後產生）
 ```
 
-使用者設定儲存在 `models.json`、`ui-settings.json`、`presets.json`、`image-settings.json`、`image-presets.json`（都只在按儲存時寫入）；生成圖片與 Image Server 日誌儲存在 `image-output/`。
+使用者設定都在 `settings/`：`profiles.json`（LLM 每模型設定與參數模板）、`models.json`、`image-settings.json`、`image-presets.json`（都只在按儲存時寫入）；生成圖片與 Image Server 日誌儲存在 `image-output/`。
 
-## 參數模板與儲存
+## Image 參數模板與儲存
 
-控制窗與生圖頁都是**手動儲存**（跟 LLM 控制窗一樣）：改參數、套模板只影響這次，要留到下次開啟請按控制窗「💾 儲存參數」或生圖頁模板列的「💾 儲存」；未存時會顯示提示。只是測參數就不用存，關掉即還原。
+Image 控制窗與生圖頁都是**手動儲存**（跟 LLM 控制窗一樣）：改參數、套模板只影響這次，要留到下次開啟請按控制窗「💾 儲存參數」或生圖頁模板列的「💾 儲存」；未存時會顯示提示。只是測參數就不用存，關掉即還原。
 
-控制窗內建三個**完整模板**（存在 `image-presets.json`，第一次按儲存才寫檔），選了會一起換 runtime、全部模型欄位、額外指令與參考圖參數；選到對應的生圖模型檔也會自動套用。內建模板可改、可覆蓋，刪掉後不會再自動補回。自己另存模板時可選「完整模板」或只存「怎麼跑」（offload、取樣快取、VAE 分塊、Flash Attention…）。
+控制窗內建三個**完整模板**（存在 `settings/image-presets.json`，第一次按儲存才寫檔），選了會一起換 runtime、全部模型欄位、額外指令與參考圖參數；選到對應的生圖模型檔也會自動套用。內建模板可改、可覆蓋，刪掉後不會再自動補回。自己另存模板時可選「完整模板」或只存「怎麼跑」（offload、取樣快取、VAE 分塊、Flash Attention…）。
 
 | 內建模板 | runtime | 生圖模型 | LLM 編碼器 | VAE | 額外 |
 |---|---|---|---|---|---|
@@ -125,7 +244,7 @@ GGUFRun/
 
 生圖頁另有自己的模板列（內建「頁面預設」「Qwen Turbo 8 步」「MOSS 4 步」「MOSS 8 步 DMD」，可另存／刪除自訂模板），管的是步數、CFG、取樣器、加速排程、LoRA 勾選與強度等每張圖的參數。開頁時若載入的是 Qwen Turbo、MOSS 4 步或 MOSS 8 步模型，會自動套用對應模板（不寫入存檔）。
 
-LLM 主視窗的模板是**完整組合**：主模型、草稿模型（DF）、啟動設定與進階參數一起存。從模板下拉手動選一個模板，主模型與草稿會跟著換成模板記錄的那組；反過來選主模型時，會自動套用該模型綁定的模板，參數與草稿跟著換、主模型維持你選的（草稿格式與主模型不合時不換）。沒記錄主模型的模板只套參數。選到沒綁定模板的模型時不套任何模板。「⭐ 設為預設模型」指定開啟 UI 時先選哪顆模型（它有綁定模板就一併套用），同一顆再按一次取消；沒設定時沿用上次儲存的模型。
+LLM 主視窗的設定方式（每顆模型一份設定＋只含參數的模板）見上方「LLM 控制台」。
 
 ## Qwen-Image-2.1-Turbo 官方 8 步（生圖頁「加速排程」）
 

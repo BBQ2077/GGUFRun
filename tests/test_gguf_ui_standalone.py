@@ -17,7 +17,7 @@ spec.loader.exec_module(ui)
 assert "llm_exl3" not in sys.modules and "llm_rocm" not in sys.modules
 env, note = ui.prepare_llama_launch(["llama-server.exe"], ".")
 assert note == "" and "PATH" in env
-ui.save_settings = lambda d: None
+ui.save_store = lambda d: True
 root = tk.Tk(); root.withdraw()
 app = ui.App(root)
 vals = list(app.cb_model.cget("values"))

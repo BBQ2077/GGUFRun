@@ -12,6 +12,7 @@ from unittest import mock
 BASE = Path(__file__).resolve().parents[1]
 TMP = None   # 暫存 fixture 放系統暫存資料夾
 sys.path.insert(0, str(BASE))
+sys.path.insert(0, str(BASE / 'lib'))
 spec = importlib.util.spec_from_file_location('image_ui_sdk_test', BASE / 'image-ui.py')
 ui = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ui)

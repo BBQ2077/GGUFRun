@@ -4,7 +4,6 @@ import importlib.util
 import io
 import json
 import pathlib
-import os
 import threading
 import unittest
 import urllib.error
@@ -13,12 +12,9 @@ from contextlib import redirect_stdout
 from http.server import ThreadingHTTPServer
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-# EXL3_TEST_RUNTIME can point to a separately checked-out runtime repository.
-SERVER = (pathlib.Path(os.environ["EXL3_TEST_RUNTIME"]).resolve() / "server.py"
-          if os.environ.get("EXL3_TEST_RUNTIME") else
-          next((p for p in (ROOT / "RUNTIMES/exl3-gfx1201-inkling/server.py", ROOT / "RUNTIMES/exl3-gfx1201-b/server.py",
+SERVER = next((p for p in (ROOT / "RUNTIMES/exl3-gfx1201-inkling/server.py", ROOT / "RUNTIMES/exl3-gfx1201-b/server.py",
                          ROOT / "RUNTIMES/exl3-gfx1201/server.py")
-                if p.is_file()), ROOT / "RUNTIMES/exl3-gfx1201/server.py"))
+               if p.is_file()), ROOT / "RUNTIMES/exl3-gfx1201/server.py")
 if SERVER.is_file():
     SPEC = importlib.util.spec_from_file_location("exl3_server", SERVER)
     srv = importlib.util.module_from_spec(SPEC)
