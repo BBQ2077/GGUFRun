@@ -688,7 +688,15 @@ ADV_SPEC = [
     ("--spec-draft-n-min",    "sdnmin",  "草稿長度下限 (n-min)",   "最少用幾個草稿 token。llama.cpp 預設 0（= 不限制）"),
     ("--spec-draft-p-split",  "sdpsplit", "草稿切分機率 (p-split)", "草稿切分機率。llama.cpp 預設 0.10"),
     ("--spec-draft-p-min",    "sdpmin",  "草稿最低機率 (p-min)",   "貪婪解碼時的最低草稿機率。llama.cpp 預設 0.00"),
+    ("--spec-draft-sampling", "sdsamp",  "草稿抽樣方式",
+     "probabilistic＝草稿照請求的溫度抽樣，主模型用拒絕取樣驗證，輸出分佈不變｜greedy＝草稿只取最可能的字。"
+     "llama.cpp 預設 greedy。\n"
+     "temp 0 時兩者相同；temp 大於 0（例如 1.0）時 probabilistic 的草稿接近主模型實際抽到的字，接受率較高（llama.cpp #30663）。"),
+    ("--spec-draft-n-ubatch", "sdnub",   "草稿批次 (n-ubatch)",
+     "草稿 context 一次最多處理幾個 token，調小省顯存。llama.cpp 預設 0＝跟 -ub 一樣。\n"
+     "草稿的運算暫存照這個值預留，詞表越大佔越多；DFlash2 一次只草稿一個 block（8 個位置），填 128 就夠。"),
 ]
+SPEC_SAMPLING = ("", "greedy", "probabilistic")
 
 # 附加 n-gram 草稿（從前文抄，對應 EXL3 的 -hdt／-ngram）：併進 --spec-type 的逗號清單，可與 MTP／DF 同時用。
 # 實測 Gemma4-26B（改函式後完整輸出，1678 token）：MTP 單獨 61.2 tok/s → MTP＋ngram-mod 85.2 tok/s。
@@ -764,6 +772,10 @@ ADV_MOE = [
     ("--n-cpu-ffn", "ncffn", "密集 FFN 放 CPU 層數 (-ncffn)",
      "把前 N 層的「密集」FFN 權重留在 CPU。\n"
      "這是給非 MoE（dense）模型用的；MoE 模型的專家權重請用上面的 -ncmoe。"),
+    ("--moe-cache-cpu-share", "moeshare", "快取未命中給 CPU 比例 (--moe-cache-cpu-share)",
+     "MoE 顯卡快取滿了以後，沒命中的專家有多少比例改由 CPU 直接用 RAM 裡的權重算（0～1），其餘照舊經 PCIe 搬上顯卡。\n"
+     "llama.cpp 預設 0＝全部搬上顯卡。PCIe 慢、RAM 快，或專家沒釘選在 RAM（-lm mmap）時分給 CPU 可能較快；"
+     "釘選（-lm none／mlock／dio）時上傳走滿 PCIe 速度，常沒幫助。要搭配 MoE 顯卡快取才有作用。"),
 ]
 
 PROFILES_FILE = os.path.join(SETTINGS_DIR, "profiles.json")     # 每顆模型的設定＋參數模板＋全域設定
@@ -1437,7 +1449,7 @@ class App:
             _v.trace_add("write", lambda *_a: self._sync_model_status())
         for _v in (self.ctx, self.ctk, self.ctv, self.adv["parallel"]):
             _v.trace_add("write", lambda *_a: self._sync_model_status() if self.is_exl3() else None)
-        for _key in [x[0] for x in llm_exl3.PLACEMENT_FIELDS] + ["exl3_embd", "exl3_runtime"] + list(llm_exl3.ACCEL_KEYS):
+        for _key in [x[0] for x in llm_exl3.PLACEMENT_FIELDS] + ["exl3_embd", "exl3_mcs_static", "exl3_runtime"] + list(llm_exl3.ACCEL_KEYS):
             if _key in self.adv:
                 self.adv[_key].trace_add("write", lambda *_a: self._apply_exdram())
         self.model.trace_add("write", self._on_model_change)
@@ -1493,7 +1505,7 @@ class App:
         for _group in (ADV_OPT, ADV_SPEC, ADV_NGRAM, ADV_CACHE, ADV_MOE, ADV_LOAD, ADV_LORA, ADV_EXTRA):
             for _r in _group:
                 self.adv[_r[1]] = tk.StringVar(value="")
-        for _k in ("sngram", "chattpl", "rea_effort", "lora_scale", "exl3_embd", "exl3_runtime",
+        for _k in ("sngram", "chattpl", "rea_effort", "lora_scale", "exl3_embd", "exl3_mcs_static", "exl3_runtime",
                    "hip_nograph", "auto_restart"):
             self.adv[_k] = tk.StringVar(value="")
         self.adv["vision"] = tk.StringVar(value="off")
@@ -1758,7 +1770,14 @@ class App:
         p = self._page(nb, "投機解碼")
         self._note(p, "只在模式選「投機解碼」時生效；空白＝llama.cpp 預設",
                    tip="n-max 官方預設 3；顯存小的卡 2～3 常比 4 快，可自己從 1 掃到 6 找最快值。")
-        self._adv_rows(p, ADV_SPEC)
+        for _r in ADV_SPEC:
+            if _r[1] == "sdsamp":
+                _cb = ttk.Combobox(p, textvariable=self.adv["sdsamp"], values=list(SPEC_SAMPLING),
+                                   state="readonly", width=14)
+                self._field(p, _r[2], _cb, "temp 大於 0 建議 probabilistic（預設 greedy）", key=_r[1],
+                            tip=f"{_r[0]}\n{_r[3]}")
+            else:
+                self._adv_rows(p, [_r])
         self._section(p, "附加 n-gram（從前文抄草稿，可和 MTP／DF 同時用）")
         _cb = ttk.Combobox(p, textvariable=self.adv["sngram"], values=list(NGRAM_TYPES), state="readonly", width=14)
         self._field(p, "附加 n-gram", _cb, "空白＝不用；建議 ngram-mod", key="sngram",
@@ -1776,6 +1795,9 @@ class App:
         self.moecache = ttk.Entry(p, textvariable=self.adv["moecache"], width=14)
         self._field(p, "MoE 顯卡快取 MiB", self.moecache, "常用專家複製到顯卡（搭配 all 最有效）",
                     key="moecache", tip=ADV_MOE[1][3])
+        self.moeshare = ttk.Entry(p, textvariable=self.adv["moeshare"], width=14)
+        self._field(p, "快取未命中給 CPU 比例", self.moeshare, "0～1：沒命中的專家分給 CPU 算（預設 0）",
+                    key="moeshare", tip=next(r[3] for r in ADV_MOE if r[1] == "moeshare"))
         self.ubatch = ttk.Entry(p, textvariable=self.adv["ubatch"], width=14)
         self._field(p, "預填批次 (-ub)", self.ubatch, "專家放 RAM 時越大預填越快（預設 512）",
                     key="ubatch", tip=ADV_MOE[2][3])
@@ -1919,7 +1941,7 @@ class App:
             parts.append("、".join(flags))
         if self.is_exl3():
             n = sum(1 for k in [x[0] for x in llm_exl3.PLACEMENT_FIELDS] + list(llm_exl3.ACCEL_KEYS)
-                    + ["exl3_embd", "exl3_runtime"] if k in a and a[k].get().strip())
+                    + ["exl3_embd", "exl3_mcs_static", "exl3_runtime"] if k in a and a[k].get().strip())
             if n:
                 parts.append(f"EXL3 {n} 項")
         return "｜".join(parts) if parts else "全部用 llama.cpp 預設"
@@ -2077,6 +2099,10 @@ class App:
         _embd = ttk.Checkbutton(p, text="Embedding 逐次讀取 (-embd)", variable=self.adv["exl3_embd"], onvalue="1", offvalue="")
         self._check_row(p, _embd, short_desc(_embd_help))
         self._engine_reg("exl3_embd", _embd, Tip(_embd, _embd_help))
+        _mcss = ttk.Checkbutton(p, text="-mcs 專家位置固定（不動態調度）", variable=self.adv["exl3_mcs_static"],
+                                onvalue="1", offvalue="")
+        self._check_row(p, _mcss, short_desc(llm_exl3.MCS_STATIC_HELP))
+        self._engine_reg("exl3_mcs_static", _mcss, Tip(_mcss, llm_exl3.MCS_STATIC_HELP))
         self._section(p, "加速／快取／草稿")
         for _key, _label, _kind, _help in llm_exl3.ACCEL_FIELDS:
             _short = getattr(llm_exl3, "ACCEL_SHORT", {}).get(_key) or _help.split("\n")[0]
@@ -2769,7 +2795,7 @@ class App:
             vision=self.adv["vision"].get(),
             parallel=self.adv["parallel"].get() if "parallel" in self.adv else "2",
             placement={k: self.adv[k].get() for k in
-                       [x[0] for x in llm_exl3.PLACEMENT_FIELDS] + ["exl3_embd"] if k in self.adv},
+                       [x[0] for x in llm_exl3.PLACEMENT_FIELDS] + ["exl3_embd", "exl3_mcs_static"] if k in self.adv},
             accel={k: self.adv[k].get() for k in llm_exl3.ACCEL_KEYS if k in self.adv})
         ignored = [k for k in llm_exl3.LLAMA_ONLY if k in self.adv and self.adv[k].get().strip()]
         if self.rbud.get().strip() not in ("", "-1"):
@@ -2832,6 +2858,10 @@ class App:
                 if not _ncmoe or _ncmoe == "0":
                     self._build_notes.append("[MoE] ⚠ 有填 MoE 顯卡快取，但沒有專家放 RAM（-ncmoe 空白或 0）→ 快取不會生效；"
                                              "要用快取請把 -ncmoe 填 all 或層數")
+            if _r[1] == "moeshare":
+                _mc = self.adv["moecache"].get().strip() if "moecache" in self.adv else ""
+                if not _mc or _mc == "0":
+                    self._build_notes.append("[MoE] ⚠ 有填快取未命中給 CPU 比例，但沒開 MoE 顯卡快取 → 這項不會生效")
             if _r[1] == "ubatch" and _v.isdigit() and int(_v) > 2048:
                 cmd += ["-b", _v]                    # -b 預設 2048，-ub 不能大於 -b
             cmd += [_r[0], _v]
@@ -3215,6 +3245,10 @@ class App:
         self.btn_stop.config(state="normal")
         self.lbl.config(text="狀態：啟動中…", foreground="#b80")
 
+    def _exl3_env(self):
+        """EXL3 啟動要額外加的環境變數（目前只有 -mcs 固定專家位置）。"""
+        return llm_exl3.launch_env({k: self.adv[k].get() for k in ("exl3_mcs", "exl3_mcs_static") if k in self.adv})
+
     def _start_exl3(self, port):
         """EXL3：獨立 runtime 的 OpenAI 相容 server。只會停掉這套 runtime 自己的殘留程序。"""
         global proc
@@ -3249,8 +3283,12 @@ class App:
         self._log("$ " + subprocess.list2cmdline(cmd) + "\n")
         self._log(self._spec_note)
         self._vram_baseline()
+        extra_env = self._exl3_env()
+        if extra_env:
+            self._log("[EXL3] 環境變數：" + " ".join(f"{k}={v}" for k, v in extra_env.items()) + "\n")
         try:
             proc = subprocess.Popen(cmd, cwd=self._exl3_rt(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    env={**os.environ, **extra_env},
                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except Exception as e:
             messagebox.showerror("啟動失敗", str(e))
@@ -4298,6 +4336,8 @@ class App:
         env = ""
         if not self.is_exl3() and self.adv["hip_nograph"].get() == "1":
             env = "環境變數：GGML_CUDA_DISABLE_GRAPHS=1\n\n"
+        elif self.is_exl3() and self._exl3_env():
+            env = "環境變數：" + " ".join(f"{k}={v}" for k, v in self._exl3_env().items()) + "\n\n"
         messagebox.showinfo("完整啟動指令", env + " ".join(cmd))
 
     def refresh_status(self):

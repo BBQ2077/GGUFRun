@@ -773,6 +773,36 @@ class ExtraArgsSpecTests(unittest.TestCase):
         self.assertIn("找不到這個草稿檔", note)
         self.assertEqual(self.spec_values(cmd), ["draft-mtp"])
 
+    def test_draft_sampling_and_ubatch_go_with_ui_spec_block(self):
+        app = self.make_app(builtin_mtp=1)
+        app.adv["sdsamp"].set("probabilistic")
+        app.adv["sdnub"].set("128")
+        with mock.patch.object(gguf_ui, "gguf_mtp_layers", lambda _p: 1):
+            cmd = app.build_cmd()
+        self.assertEqual(cmd[cmd.index("--spec-draft-sampling") + 1], "probabilistic")
+        self.assertEqual(cmd[cmd.index("--spec-draft-n-ubatch") + 1], "128")
+        app.adv["extra_args"].set("-md x.gguf --spec-type draft-dflash")   # 自訂指令接管投機旗標
+        with mock.patch.object(gguf_ui, "gguf_mtp_layers", lambda _p: 1):
+            cmd = app.build_cmd()
+        self.assertNotIn("--spec-draft-sampling", cmd)
+        self.assertNotIn("--spec-draft-n-ubatch", cmd)
+        app = self.make_app(mode="normal", builtin_mtp=1)
+        app.adv["sdsamp"].set("probabilistic")
+        cmd = app.build_cmd()
+        self.assertNotIn("--spec-draft-sampling", cmd)
+
+    def test_moe_cache_cpu_share(self):
+        app = self.make_app(mode="normal")
+        app.adv["ncmoe"].set("all")
+        app.adv["moecache"].set("8000")
+        app.adv["moeshare"].set("0.5")
+        cmd = app.build_cmd()
+        self.assertEqual(cmd[cmd.index("--moe-cache-cpu-share") + 1], "0.5")
+        self.assertFalse(any("CPU 比例" in n for n in app._build_notes))
+        app.adv["moecache"].set("")
+        app.build_cmd()
+        self.assertTrue(any("CPU 比例" in n for n in app._build_notes))
+
 
 if __name__ == "__main__":
     unittest.main()

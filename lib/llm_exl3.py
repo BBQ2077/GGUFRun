@@ -102,6 +102,24 @@ def has_vision(path):
         os.path.isfile(os.path.join(path, "preprocessor_config.json"))
 
 
+def has_builtin_mtp(path):
+    """主模型有沒有內建 MTP 層（config 的 mtp_num_hidden_layers，或 safetensors 索引裡的 mtp.* 權重）。"""
+    if not path or not os.path.isdir(path):
+        return False
+    cfg = _config(path)
+    t = cfg.get("text_config")
+    t = t if isinstance(t, dict) else cfg
+    n = t.get("mtp_num_hidden_layers", cfg.get("mtp_num_hidden_layers"))
+    if isinstance(n, int) and n > 0:
+        return True
+    try:
+        with open(os.path.join(path, "model.safetensors.index.json"), encoding="utf-8") as f:
+            wm = json.load(f).get("weight_map") or {}
+        return any(k.startswith("mtp.") or ".mtp." in k for k in wm)
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def vision_bytes(path):
     """視覺塔權重位元組（safetensors 標頭裡名稱含 "visual" 的張量）；沒有視覺塔為 0。"""
     if not has_vision(path):
@@ -335,8 +353,14 @@ def draft_matches(main, draft):
         bt = b.get("text_config", b)
         return (a.get("hidden_size") == b.get("backbone_hidden_size")
                 and a.get("vocab_size") == bt.get("vocab_size"))
-    return (a.get("hidden_size") == b.get("hidden_size") and a.get("vocab_size") == b.get("vocab_size")
-            and target_depth(a) == b.get("num_target_layers"))
+    same = a.get("hidden_size") == b.get("hidden_size") and a.get("vocab_size") == b.get("vocab_size")
+    depth = target_depth(a)
+    if b.get("num_target_layers") is not None:
+        return same and depth == b.get("num_target_layers")
+    # SpecForge 轉出的 DFlash2 把 num_target_layers 寫成 null：改看擷取層編號都落在主模型層數內
+    taps = b.get("dflash_config", {}).get("target_layer_ids") or b.get("target_layer_ids") or []
+    return (same and isinstance(depth, int) and bool(taps)
+            and all(isinstance(t, int) and 0 <= t < depth for t in taps))
 
 
 def guess_draft(main, base):
@@ -367,6 +391,7 @@ _EXL3_NO_SAMPLER = "ExLlamaV3 沒有這種取樣器"
 _DFLASH_ONLY_MAX = "EXL3 的 DFlash2 草稿只看「草稿長度上限」"
 NA_REASONS = {
     "ngl": _ON_GPU, "ngld": _ON_GPU, "nkvo": _ON_GPU, "ncmoe": _ON_GPU, "ncffn": _ON_GPU, "moecache": _ON_GPU,
+    "moeshare": _ON_GPU,
     "ubatch": "EXL3 的預填分塊由 runtime 自己決定，沒有 -ub 這個參數",
     "sngram": "EXL3 請用「從前文抄」的 -hdt／-ngram 欄位（同一種機制）",
     "ngmatch": "EXL3 請用「從前文抄」的 -hdt／-ngram 欄位", "ngmin": "EXL3 請用「從前文抄」的 -hdt／-ngram 欄位",
@@ -382,6 +407,7 @@ NA_REASONS = {
     "typ": _EXL3_NO_SAMPLER, "dtr": _EXL3_NO_SAMPLER, "dte": _EXL3_NO_SAMPLER,
     "mir": _EXL3_NO_SAMPLER, "mirlr": _EXL3_NO_SAMPLER, "mirent": _EXL3_NO_SAMPLER,
     "sdnmin": _DFLASH_ONLY_MAX, "sdpsplit": _DFLASH_ONLY_MAX, "sdpmin": _DFLASH_ONLY_MAX,
+    "sdsamp": _DFLASH_ONLY_MAX, "sdnub": _DFLASH_ONLY_MAX,
     "loadmode": "EXL3 直接從 safetensors 載入顯卡，沒有 mmap／延遲讀取模式",
     "lazymode": "EXL3 直接從 safetensors 載入顯卡，沒有 mmap／延遲讀取模式",
     "lora": "EXL3 不能套用 GGUF LoRA", "lora_scale": "EXL3 不能套用 GGUF LoRA",
@@ -465,6 +491,7 @@ ACCEL_SHORT = {
 }
 GGUF_NA = {**{key: "EXL3 專用；GGUF 請使用 -ncmoe／-ncffn 等欄位" for key, _label, _help in PLACEMENT_FIELDS},
            "exl3_embd": "EXL3 專用的 embedding 逐次讀取選項",
+           "exl3_mcs_static": "EXL3 專用：-mcs 的專家位置固定／動態調度",
            **{key: "EXL3 專用（新版 runtime 的加速／快取／草稿選項）" for key in ACCEL_KEYS}}
 VISION_MODES = ("off", "gpu", "ram")
 # 選到 EXL3 模型時，仍可用的欄位在提示框多加的說明
@@ -522,6 +549,19 @@ def parallel_count(value):
     if not 1 <= count <= 8:
         raise ValueError("同時生成數必須是 1～8 的整數")
     return count
+
+
+MCS_STATIC_HELP = ("只對「每層 CPU 專家數 (-mcs)」有效。勾選＝專家位置固定：每層尾端 N 個專家一直在 CPU，"
+                   "執行中不搬動（啟動時加環境變數 EXL3_MOE_CPU_SWAP=0）。\n"
+                   "未勾選＝runtime 預設的動態調度：依使用頻率把常用專家換到 GPU、少用的換到 CPU。")
+
+
+def launch_env(placement):
+    """EXL3 啟動要額外加的環境變數（dict）。目前只有 -mcs 固定專家位置。"""
+    placement = placement or {}
+    on = str(placement.get("exl3_mcs_static", "")).strip().lower() in ("1", "true", "on")
+    mcs = str(placement.get("exl3_mcs", "")).strip()
+    return {"EXL3_MOE_CPU_SWAP": "0"} if on and mcs not in ("", "0") else {}
 
 
 def build_cmd(main, runtime, base, *, port, ctx, ctk, ctv, think, effort, speculative,
@@ -606,6 +646,10 @@ def build_cmd(main, runtime, base, *, port, ctx, ctk, ctv, think, effort, specul
     if mcl or mcs:
         mode = f"前 {mcl} 個 MoE 層的專家" if mcl else f"每層尾端 {mcs} 個專家"
         note += f"[EXL3] DRAM 放置：{mode}由 CPU 計算；執行緒 {mct if mct is not None else '自動'}\n"
+    if mcs:
+        note += ("[EXL3] -mcs 專家位置：固定（EXL3_MOE_CPU_SWAP=0，執行中不搬動專家）\n"
+                 if launch_env(placement) else
+                 "[EXL3] -mcs 專家位置：動態調度（runtime 預設，常用專家會換到 GPU）\n")
     vision = (vision or "off").strip().lower()
     if vision not in VISION_MODES:
         raise ValueError("視覺只能選 off／gpu／ram")
@@ -619,10 +663,12 @@ def build_cmd(main, runtime, base, *, port, ctx, ctk, ctv, think, effort, specul
     if speculative:
         draft = None if drafter == "-" else (drafter or guess_draft(main, base))
         ok, why = draft_supported(draft, runtime) if draft else (True, "")
+        mtp = has_builtin_mtp(main)
         if draft and not ok:
-            note += f"[EXL3] ⚠ {os.path.basename(draft)}：{why} → 只用主模型解碼\n"
+            note += f"[EXL3] ⚠ {os.path.basename(draft)}：{why} → " + \
+                    ("改用主模型內建 MTP\n" if mtp else "只用主模型解碼\n")
             draft = None
-        elif draft:
+        if draft:
             if not draft_matches(main, draft):
                 note += f"[EXL3] ⚠ {os.path.basename(draft)} 看起來跟主模型不搭（照常啟動，以實際載入結果為準）\n"
             block = draft_block(draft)
@@ -636,7 +682,15 @@ def build_cmd(main, runtime, base, *, port, ctx, ctk, ctv, think, effort, specul
                     n, _ = draft_count(draft_max, 2 ** 31)
                     cmd += ["-ndt", str(n)]
                 note += f"[EXL3] 投機解碼：{os.path.basename(draft)}（沒有 dflash_config.block_size，草稿長度由 runtime 決定）\n"
-        elif ok:
+        elif mtp:
+            cmd += ["-mtp"]
+            if str(draft_max or "").strip():
+                n, _ = draft_count(draft_max, 2 ** 31)
+                cmd += ["-ndt", str(n)]
+                note += f"[EXL3] 投機解碼：主模型內建 MTP（-mtp），一次草稿 {n} 個 token\n"
+            else:
+                note += "[EXL3] 投機解碼：主模型內建 MTP（-mtp），草稿長度由 runtime 決定\n"
+        else:
             note += "[EXL3] 沒有相容的 EXL3 草稿 → 只用主模型解碼\n"
     for key, flag in SAMPLING:
         val = str(sampling.get(key, "")).strip()

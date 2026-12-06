@@ -15,7 +15,6 @@ GGUFRun 使用 Python 標準庫的 Tkinter 管理 [llama.cpp](https://github.com
 | 選擇示例 | 下載檔案 | runtime 注意事項 |
 |---|---|---|
 | Spark-X2.5-4B | [Spark-X2.5-4B-Q4_K_M.gguf](https://huggingface.co/abenzerps/Spark-X2.5-4B-GGUF/blob/main/Spark-X2.5-4B-Q4_K_M.gguf) | 模型頁要求 llama.cpp **b10828 或更新／相容建置**，舊版本可能不認得此架構。 |
-| Ternary Bonsai 2 27B | [Ternary-Bonsai-2-27B-PTQ1_0.gguf](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf/blob/main/Ternary-Bonsai-2-27B-PTQ1_0.gguf) | **官方 llama.cpp 不能跑 PTQ1_0**；另需 [PrismML-Eng/llama.cpp](https://github.com/PrismML-Eng/llama.cpp) 的相容 Windows 建置，放入 `RUNTIMES/llama-bonsai/`，並在 GUI 選擇該 runtime。 |
 
 其他 [GGUF 模型](https://huggingface.co/models?search=GGUF)也能用，但要先核對模型架構、runtime 版本及授權。草稿模型、LLM LoRA、視覺 mmproj 均非純文字聊天必備。雙擊 `start-ui.bat`（或 `py -3 gguf-ui.py`）選主模型和 runtime 啟動；預設網址是 `http://127.0.0.1:18435/`。命令列 `start-gguf.bat Spark-X2.5-4B-Q4_K_M.gguf dryrun` 可先預覽指令，去掉 `dryrun` 才會啟動；此批次檔**只使用 `llama-official/`**，Bonsai 請用 GUI 選專用 runtime。
 
@@ -43,8 +42,8 @@ GGUFRun 使用 Python 標準庫的 Tkinter 管理 [llama.cpp](https://github.com
 | 分頁 | 內容 |
 |---|---|
 | 取樣 | temp／top-p／top-k／min-p、重複懲罰、DRY、XTC／typical／dynatemp／mirostat |
-| 投機解碼 | 草稿長度上下限、切分機率、最低機率、附加 n-gram（`ngram-mod` 比對長度與最短草稿） |
-| 記憶體與載入 | `-ncmoe`、MoE 顯卡快取、`-ub`、`-ncffn`、載入模式（`-lm`）、延遲讀取（`-lzm`）、前文快取（`--cache-ram`）、存檔點 |
+| 投機解碼 | 草稿長度上下限、切分機率、最低機率、草稿抽樣方式（`--spec-draft-sampling`）、草稿批次（`--spec-draft-n-ubatch`）、附加 n-gram（`ngram-mod` 比對長度與最短草稿） |
+| 記憶體與載入 | `-ncmoe`、MoE 顯卡快取、快取未命中給 CPU 比例（`--moe-cache-cpu-share`）、`-ub`、`-ncffn`、載入模式（`-lm`）、延遲讀取（`-lzm`）、前文快取（`--cache-ram`）、存檔點 |
 | 聊天模板／LoRA | 聊天模板檔、LoRA 與強度 |
 | 穩定性／自訂 | 停用 HIP Graph、崩潰後自動重啟、自訂參數、預覽完整指令、參數全部清空 |
 | EXL3 | EXL3 runtime、DRAM／CPU 放置、加速／快取／草稿（只在主模型是 EXL3 資料夾時出現） |
@@ -156,14 +155,18 @@ server 不是按「■ 停止」而結束時，日誌會寫出：結束碼的意
 
 ## EXL3 模式（選配，AMD RX 9070 系列）
 
-GGUFRun 也能啟動 [ExLlamaV3](https://github.com/turboderp-org/exllamav3) 的 EXL3 量化模型。執行環境另外發布在 **[BBQ2077/exl3-windows-gfx1201](https://github.com/BBQ2077/exl3-windows-gfx1201)**：原生 Windows、免安裝，內附 Python／PyTorch ROCm 10.1 與預編譯核心，**只支援 gfx1201（RX 9070 XT／9070／9070 GRE、Radeon AI PRO R9700）**。不用 EXL3 就不必下載，一般 GGUF 不受影響。
+GGUFRun 也能啟動 [ExLlamaV3](https://github.com/turboderp-org/exllamav3) 的 EXL3 量化模型。執行環境另外發布在 **[BBQ2077/exl3-1.6.7-windows-gfx1201-inkling](https://github.com/BBQ2077/exl3-1.6.7-windows-gfx1201-inkling)**（ExLlamaV3 1.6.7，支援 Inkling 2 Mini、Qwen4-35B-A3B、MTP）：原生 Windows、免安裝，內附 Python／PyTorch ROCm 10.1 與預編譯核心，**只支援 gfx1201（RX 9070 XT／9070／9070 GRE、Radeon AI PRO R9700）**。不用 EXL3 就不必下載，一般 GGUF 不受影響。
 
-1. 從該倉庫的 Releases 下載 A 包（Python 環境）與 B 包（程式），都解壓到 `RUNTIMES/exl3-gfx1201-b/`（舊的 `exl3-gfx1201/` 仍可用，介面會優先選 `-b`）。A 包用 `v2026.10.16`，B 包抓最新。
-2. EXL3 模型放 `LLM-MODELS-EXL3/<模型資料夾>/`，一個模型一個資料夾。例如 [turboderp/Qwen3.8-27B-exl3](https://huggingface.co/turboderp/Qwen3.8-27B-exl3) 的 `SC_3.00bpw_H4_V4` 分支（12.1 GiB，16 GB 顯卡適用），搭配 DFlash2 草稿 [parth-thakre/Qwen3.8-27B-DFlash2-EXL3-3.0bpw](https://huggingface.co/parth-thakre/Qwen3.8-27B-DFlash2-EXL3-3.0bpw) 做投機解碼。
+1. 從該倉庫的 Releases 下載 A 包（Python 環境）與 B 包（程式），都解壓到 `RUNTIMES/exl3-gfx1201-inkling/`。A 包用 `v2026.11.30`，B 包抓最新。
+2. EXL3 模型放 `LLM-MODELS-EXL3/<模型資料夾>/`，一個模型一個資料夾。例如 [turboderp/Qwen4-35B-A3B-exl3](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3) 的 `3.65bpw_h5_ng8` 分支（MoE，專家可放 CPU），或 [turboderp/Qwen3.8-27B-exl3](https://huggingface.co/turboderp/Qwen3.8-27B-exl3) 的 `SC_3.00bpw_H4_V4` 分支搭配 DFlash2 草稿 [parth-thakre/Qwen3.8-27B-DFlash2-EXL3-3.0bpw](https://huggingface.co/parth-thakre/Qwen3.8-27B-DFlash2-EXL3-3.0bpw)。
 3. 主模型下拉選 `[EXL3] …` 即改用 EXL3 啟動；「常用設定」的 **視覺（看圖）** 可選 `off`／`gpu`／`ram`，`ram` 把視覺塔放系統 RAM，幾乎不佔顯存。
 
-`RUNTIMES/` 下可以同時放多套 EXL3 環境：介面會優先用 `exl3-gfx1201-b`（新版），沒有時才退回 `exl3-gfx1201`。
+`RUNTIMES/` 下可以同時放多套 EXL3 環境：介面優先用 `exl3-gfx1201-inkling`，沒有時用第一套（例如舊的 `exl3-gfx1201-b`）。
 「⚙ 進階設定 → EXL3」可調的項目會依該套 `server.py` 實際支援的參數自動顯示；舊版沒有的開關會自動略過，不會讓 server 啟動失敗。
+
+**投機解碼**：模式選「投機解碼」時，草稿下拉選 EXL3 草稿或 BF16 的 DFlash2 資料夾（依 `dflash_config.target_layer_ids` 自動配對）。選「不使用外掛 DF」或沒有相容草稿、而主模型內建 MTP（config 的 `mtp_num_hidden_layers` 或 `mtp.*` 權重）時自動加 `-mtp`，草稿長度上限填 1 即 `-ndt 1`。
+
+**專家放 CPU**（「⚙ 進階設定 → EXL3 → 放置（DRAM／CPU）」，專家需為 mul1 codebook）：`-mcl N` 前 N 層整層放 CPU；`-mcs K` 每層尾端 K 個專家放 CPU，GPU 與 CPU 同時算，預設動態調度常用專家回 GPU。勾「-mcs 專家位置固定（不動態調度）」時啟動加環境變數 `EXL3_MOE_CPU_SWAP=0`。RX 9070 實測 Qwen4-35B-A3B 3.65bpw、Context 98304、Q4 KV、`-mcs 80`＋MTP `-ndt 1`：生成 55～58 tok/s、填充 550 tok/s。
 
 **同時生成多路**：新版 runtime 的 `--parallel` 讓多個對話同時生成（1～8 路，預設 2），每一路有自己的串流與取消。
 每路 Context 分開設定；路數 × 每路 Context 就是總 KV 容量，顯存不夠時先降每路 Context 或路數。
